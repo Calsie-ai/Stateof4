@@ -1,6 +1,12 @@
 name: Publish Python package
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Upload a validated final release to PyPI'
+        type: boolean
+        required: true
+        default: false
 permissions:
   contents: read
 jobs:
@@ -13,6 +19,17 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install build twine "numpy>=1.24"
       - run: PYTHONPATH=src python -m unittest discover -s tests
+      - name: Reject non-final publication
+        if: inputs.publish_release
+        run: |
+          python - <<'PY_RELEASE'
+          import tomllib
+          from packaging.version import Version
+          with open("pyproject.toml", "rb") as f:
+              version = Version(tomllib.load(f)["project"]["version"])
+          if version.is_prerelease or version.is_devrelease:
+              raise SystemExit("Development/prerelease publishing is disabled")
+          PY_RELEASE
       - run: python -m build
       - run: python -m twine check dist/*
       - uses: actions/upload-artifact@v4
@@ -20,6 +37,7 @@ jobs:
           name: python-package
           path: dist/
   publish:
+    if: inputs.publish_release
     needs: build
     runs-on: ubuntu-latest
     environment: pypi

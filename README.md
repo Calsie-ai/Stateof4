@@ -23,6 +23,16 @@ pip install -e .
 
 The core uses only Python's standard library. The optional generic gate uses NumPy. Vision extras require PyTorch, OpenCV, NumPy and Transformers; install a suitable CUDA-enabled PyTorch build separately if needed.
 
+## Architecture baseline
+
+| Module | Purpose |
+|---|---|
+| TemporalState | Four-state representation of time and transitions |
+| TemporalGate | Identify relevant spatial and temporal changes |
+| TorchPatchEncoder | Avoid redundant patch computation |
+| InformationExtractor | Extract and compress temporal events |
+| LLMAdapter | Deliver compact, optionally annotated information to AI models |
+
 ## Definition
 
 | Symbol | Meaning |
@@ -76,6 +86,28 @@ print(second.computed_tokens, second.reused_tokens)
 
 The adapter skips actual patch-local encoder calls on inactive rows and reconstructs a full sequence from cached features. It does not skip arbitrary transformer attention or guarantee equivalent output. See [PyTorch integration](docs/torch_adapter.md) for preprocessing, model compatibility, validation and cache safety.
 
+## Temporal information extraction and LLM context (v0.4.0 development)
+
+```python
+import numpy as np
+from stateof4 import TemporalGate, InformationExtractor, LLMAdapter
+
+gate = TemporalGate(8, 4)
+extractor = InformationExtractor()
+frame = np.zeros((8, 8, 3), dtype=np.uint8)
+first = extractor.update(gate.update(frame, 0), timestamp_ms=0)
+frame[:4, :4] = 255
+second = extractor.update(gate.update(frame, 33.33), timestamp_ms=33.33)
+context = LLMAdapter().prepare([first, second], question="What changed?")
+print(context.text)
+```
+
+The extractor records an initial categorical state map and subsequent temporal
+state deltas as exact patch-index ranges. The adapter produces provider-neutral
+JSON and accepts optional external annotations and caller-supplied token
+counting; it does not call an LLM. See [information extraction](docs/information_extraction.md)
+for timing, stream, context-budget and reconstruction semantics.
+
 ## Vision application
 
 The existing DINOv2 engine combines camera translation estimation, RGB hysteresis, time-dependent pixel activity, spatial patch gating, attention-level KV reuse, and fallback to native dense inference.
@@ -98,4 +130,4 @@ Licensed under the [MIT License](LICENSE). Third-party dependencies and model we
 
 ## Release status
 
-Alpha v0.3.0 (development; optional PyTorch runtime validation pending). GPU validation, reproducibility evidence, and publication are separate milestones.
+Alpha v0.4.0.dev0 (development; release validation pending, including optional PyTorch runtime tests). GPU validation, reproducibility evidence, and publication are separate milestones.
