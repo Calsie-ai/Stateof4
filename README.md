@@ -6,11 +6,12 @@ Experimental research software for representing a binary target together with it
 
 ## Install
 
-From [PyPI](https://pypi.org/project/stateof4/) (v0.2.0 features require that release):
+From [PyPI](https://pypi.org/project/stateof4/) (versioned features require the corresponding release):
 
 ```sh
 pip install stateof4
 pip install "stateof4[gate]"
+pip install "stateof4[torch]"
 pip install "stateof4[vision]"
 ```
 
@@ -58,6 +59,23 @@ print(result.active_mask, result.reusable_tokens, result.pruning_ratio)
 
 The gate identifies patches eligible for approximation through cache reuse. It does not automatically accelerate arbitrary models. See [integration documentation](docs/temporal_gate.md) and a [tiny independent-patch cache example](examples/temporal_gate.py). Reset the gate and cache together if a scheduled update fails.
 
+## Selective PyTorch patch encoder (v0.3.0, experimental)
+
+```python
+import numpy as np
+import torch
+from stateof4 import TemporalGate, TorchPatchEncoder
+
+projection = torch.nn.Conv2d(3, 16, kernel_size=14, stride=14).eval()
+adapter = TorchPatchEncoder.from_conv2d(projection, TemporalGate())
+frame = np.zeros((518, 518, 3), dtype=np.uint8)
+first = adapter.encode(frame, dt_ms=0)
+second = adapter.encode(frame, dt_ms=33.33)
+print(second.computed_tokens, second.reused_tokens)
+```
+
+The adapter skips actual patch-local encoder calls on inactive rows and reconstructs a full sequence from cached features. It does not skip arbitrary transformer attention or guarantee equivalent output. See [PyTorch integration](docs/torch_adapter.md) for preprocessing, model compatibility, validation and cache safety.
+
 ## Vision application
 
 The existing DINOv2 engine combines camera translation estimation, RGB hysteresis, time-dependent pixel activity, spatial patch gating, attention-level KV reuse, and fallback to native dense inference.
@@ -80,4 +98,4 @@ Licensed under the [MIT License](LICENSE). Third-party dependencies and model we
 
 ## Release status
 
-Alpha v0.2.0. GPU validation, reproducibility evidence, and publication are separate milestones.
+Alpha v0.3.0 (development; optional PyTorch runtime validation pending). GPU validation, reproducibility evidence, and publication are separate milestones.

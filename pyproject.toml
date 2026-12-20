@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stateof4"
-version = "0.2.0"
+version = "0.3.0"
 description = "Experimental four-state spatiotemporal computation and adaptive vision inference"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,6 +23,7 @@ Repository = "https://github.com/Calsie-ai/Stateof4"
 
 [project.optional-dependencies]
 gate = ["numpy>=1.24"]
+torch = ["numpy>=1.24", "torch>=2.1"]
 vision = ["numpy>=1.24", "opencv-python>=4.8", "torch>=2.1", "transformers>=4.40,<6"]
 
 [project.scripts]
