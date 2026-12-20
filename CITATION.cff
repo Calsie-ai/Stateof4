@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this experimental research software, please cite it."
+title: "Stateof4: Spatiotemporal Logic"
+type: software
+authors:
+  - family-names: Giri
+    given-names: Sajan
+version: 0.1.0
+repository-code: "https://github.com/Calsie-ai/Stateof4"
+license: MIT
