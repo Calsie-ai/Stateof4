@@ -5,5 +5,5 @@ from .torch_adapter import TorchPatchEncoder, EncodedFrame
 from .information import InformationExtractor, TemporalEvent, FrameObservation
 from .llm_adapter import LLMAdapter, LLMContext
 
-__version__ = "0.4.0.dev0"
+__version__ = "0.4.0"
 __all__ = ["State", "TemporalState", "AND", "OR", "NOT", "XOR", "TemporalGate", "GateResult", "TorchPatchEncoder", "EncodedFrame", "InformationExtractor", "TemporalEvent", "FrameObservation", "LLMAdapter", "LLMContext"]

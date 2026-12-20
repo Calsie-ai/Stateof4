@@ -86,7 +86,7 @@ print(second.computed_tokens, second.reused_tokens)
 
 The adapter skips actual patch-local encoder calls on inactive rows and reconstructs a full sequence from cached features. It does not skip arbitrary transformer attention or guarantee equivalent output. See [PyTorch integration](docs/torch_adapter.md) for preprocessing, model compatibility, validation and cache safety.
 
-## Temporal information extraction and LLM context (v0.4.0 development)
+## Temporal information extraction and LLM context (v0.4.0, experimental)
 
 ```python
 import numpy as np
@@ -130,4 +130,4 @@ Licensed under the [MIT License](LICENSE). Third-party dependencies and model we
 
 ## Release status
 
-Alpha v0.4.0.dev0 (development; release validation pending, including optional PyTorch runtime tests). GPU validation, reproducibility evidence, and publication are separate milestones.
+Alpha v0.4.0 (release-ready source; PyPI publication is a separate step). See [validation notes](docs/validation_v0.4.0.md) for local unit tests and author-reported Windows smoke tests. Full-model, GPU, semantic-retention and performance validation remain separate milestones.
