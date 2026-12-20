@@ -6,10 +6,11 @@ Experimental research software for representing a binary target together with it
 
 ## Install
 
-After the initial public release (not yet published):
+From [PyPI](https://pypi.org/project/stateof4/) (v0.2.0 features require that release):
 
 ```sh
 pip install stateof4
+pip install "stateof4[gate]"
 pip install "stateof4[vision]"
 ```
 
@@ -19,7 +20,7 @@ For development, from the repository root:
 pip install -e .
 ```
 
-The core uses only Python's standard library. Vision extras require PyTorch, OpenCV, NumPy and Transformers; install a suitable CUDA-enabled PyTorch build separately if needed.
+The core uses only Python's standard library. The optional generic gate uses NumPy. Vision extras require PyTorch, OpenCV, NumPy and Transformers; install a suitable CUDA-enabled PyTorch build separately if needed.
 
 ## Definition
 
@@ -41,6 +42,21 @@ print(AND(x, TemporalState(0)).state.value) # 0 (early resolution)
 ```
 
 See [theory](docs/theory.md) for formal definitions, the reference gate semantics, and the physical-material hypothesis. The conservative reference gate algebra is a proposed starting point, not a verified reconstruction of earlier experiments.
+
+## Model-independent temporal token gate (v0.2.0)
+
+```python
+import numpy as np
+from stateof4 import TemporalGate
+
+gate = TemporalGate(resolution=518, patch_size=14, persistence_ms=250)
+frame = np.zeros((518, 518, 3), dtype=np.uint8)
+result = gate.update(frame, dt_ms=0)
+# Recompute and cache every selected patch feature before the next update.
+print(result.active_mask, result.reusable_tokens, result.pruning_ratio)
+```
+
+The gate identifies patches eligible for approximation through cache reuse. It does not automatically accelerate arbitrary models. See [integration documentation](docs/temporal_gate.md) and a [tiny independent-patch cache example](examples/temporal_gate.py). Reset the gate and cache together if a scheduled update fails.
 
 ## Vision application
 
@@ -64,4 +80,4 @@ Licensed under the [MIT License](LICENSE). Third-party dependencies and model we
 
 ## Release status
 
-Alpha v0.1.0. GPU validation, reproducibility evidence, and publication are separate milestones.
+Alpha v0.2.0. GPU validation, reproducibility evidence, and publication are separate milestones.

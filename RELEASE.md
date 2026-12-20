@@ -1,7 +1,6 @@
-# Initial publishing instructions
+# Publishing a release
 
-Author: Sajan Giri. License: MIT. Distribution name: stateof4. The PyPI name is not confirmed available. GitHub repository owner: Calsie-ai; repository: Stateof4.
+Author: Sajan Giri. License: MIT. Distribution name: stateof4.
+The existing PyPI Trusted Publisher points to Calsie-ai/Stateof4, workflow publish.yml, environment pypi.
 
-In PyPI's pending Trusted Publisher form use the final distribution name from pyproject.toml, GitHub owner Calsie-ai, repository Stateof4, workflow filename publish.yml, and environment pypi. Create a GitHub environment named pypi. The publishing workflow is manually triggered from GitHub Actions and builds/tests only the dependency-free core. Do not trigger until publication is approved, metadata and source rights are reviewed, and PyPI setup is complete.
-
-After the first upload succeeds, check the project page and install the published package in a clean environment. A pending publisher does not reserve a project name.
+The v0.2.0 workflow is manually triggered from GitHub Actions and builds the distribution, runs bounded CPU unit tests (NumPy only), validates metadata, and publishes using Trusted Publishing. It does not install vision models or run GPU benchmarks. Trigger only after review. Check the resulting PyPI version and install using an isolated environment.
