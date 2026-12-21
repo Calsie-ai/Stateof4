@@ -14,10 +14,11 @@ from pathlib import Path
 
 import torch
 
-from stateof4 import __version__, TemporalAttention, TemporalTensor
+from stateof4 import (__version__, TemporalAttention, TemporalTensor,
+                     AdaptiveTemporalAttention, AdaptiveAttentionPolicy)
 
 
-POLICIES = ("dense", "conservative", "selective")
+POLICIES = ("dense", "conservative", "selective", "adaptive_safe", "adaptive_fast")
 SCENARIOS = {
     "static": (0.0,),
     "sparse": (0.073,),
@@ -32,7 +33,7 @@ def percentile(values, p):
 
 
 def make_stream(grid, dim, frames, fractions, seed):
-    """Same features, exact dirty rows and metadata for all three methods."""
+    """Same features, exact dirty rows and metadata for all methods."""
     rng = torch.Generator(device="cpu").manual_seed(seed)
     n = grid * grid
     x = torch.randn(n, dim, generator=rng, device="cpu")
@@ -65,9 +66,14 @@ def persistent_cache_bytes(layer):
 
 
 def run_stream(model, stream, policy, refresh):
-    layer = None if policy == "dense" else TemporalAttention(
-        model, selective_queries=policy == "selective", max_reuse_steps=refresh)
+    if policy.startswith("adaptive_"):
+        layer = AdaptiveTemporalAttention(model, policy=AdaptiveAttentionPolicy(
+            allow_approximate=policy == "adaptive_fast"), max_reuse_steps=refresh)
+    else:
+        layer = None if policy == "dense" else TemporalAttention(
+            model, selective_queries=policy == "selective", max_reuse_steps=refresh)
     outputs, times, q_counts, kv_counts, fulls = [], [], [], [], []
+    dispatches, cache_sizes = [], []
     with torch.no_grad():
         for item in stream:
             n = item.features.shape[0]
@@ -83,6 +89,8 @@ def run_stream(model, stream, policy, refresh):
                 y = result.features
                 q, kv, full = result.query_rows, result.kv_rows, result.full_refresh
             times.append((time.perf_counter_ns() - start) / 1e6)
+            dispatches.append(result.policy if policy.startswith("adaptive_") else policy)
+            cache_sizes.append(persistent_cache_bytes(layer))
             outputs.append(y)
             q_counts.append(q)
             kv_counts.append(kv)
@@ -90,7 +98,7 @@ def run_stream(model, stream, policy, refresh):
     return {
         "outputs": outputs, "ms": times,
         "q": q_counts, "kv": kv_counts, "full": fulls,
-        "cache_bytes": persistent_cache_bytes(layer),
+        "cache_bytes": cache_sizes[-1], "cache_sizes": cache_sizes, "dispatches": dispatches,
     }
 
 
@@ -121,7 +129,7 @@ def benchmark_case(grid, scenario, dim, heads, frames, repeats, refresh):
     runs = {policy: [] for policy in POLICIES}
     for i in range(repeats):
         # Rotate policy order to reduce systematic timing bias.
-        for policy in POLICIES[i % 3:] + POLICIES[:i % 3]:
+        for policy in POLICIES[i % len(POLICIES):] + POLICIES[:i % len(POLICIES)]:
             runs[policy].append(run_stream(model, stream, policy, refresh))
     reference = runs["dense"][0]["outputs"]
     baseline_ms = statistics.mean([t for r in runs["dense"] for t in r["ms"]])
@@ -156,6 +164,8 @@ def benchmark_case(grid, scenario, dim, heads, frames, repeats, refresh):
             "kv_projection_row_reduction_fraction": 1 - kv / (n * frames),
             "full_refreshes": sum(result["full"]),
             "persistent_attention_cache_bytes": result["cache_bytes"],
+            "max_persistent_attention_cache_bytes": max(result["cache_sizes"]),
+            "dispatch_counts": {p: result["dispatches"].count(p) for p in ("dense", "conservative", "selective")},
             "additional_input_metadata_bytes_per_frame": 0 if policy == "dense" else metadata_bytes,
             "dense_parity_all_rows": close,
             "dense_parity_active_rows": active_close,
@@ -164,6 +174,8 @@ def benchmark_case(grid, scenario, dim, heads, frames, repeats, refresh):
                     "frame": i, "input_active_rows": int(item.active_mask.sum()),
                     "query_rows": result["q"][i], "kv_rows": result["kv"][i],
                     "full_refresh": result["full"][i],
+                    "dispatch_policy": result["dispatches"][i],
+                    "persistent_cache_bytes": result["cache_sizes"][i],
                     "mean_ms": statistics.mean(r["ms"][i] for r in runs[policy]),
                     "max_abs_error": (result["outputs"][i] - reference[i]).abs().max().item(),
                 }
@@ -196,6 +208,7 @@ def main():
         "processor": platform.processor(), "logical_cpu_count": os.cpu_count(),
         "device": "cpu", "dtype": "float32", "threads": args.threads,
         "feature_dim": dim, "heads": heads, "refresh_steps": refresh,
+        "adaptive_thresholds": {"min_selective_tokens": 256, "selective_fraction": 0.50, "dense_fraction": 0.75},
         "timing_scope": "attention call only; includes wrapper overhead and cache copies; excludes input preparation, gate, patch encoding and error calculations",
         "memory_scope": "logical persistent tensor payload, not peak allocator/process memory",
         "input_scope": "synthetic exact change mask, not measured TemporalGate or semantic task",
@@ -213,12 +226,12 @@ def main():
                       f"{r['pair_reduction_fraction'] * 100:9.2f}% "
                       f"{r['rmse']:10.3g} {r['persistent_attention_cache_bytes']:9d}")
     report["conservative_parity_pass"] = all(
-        r["dense_parity_all_rows"] for r in report["results"] if r["policy"] == "conservative")
+        r["dense_parity_all_rows"] for r in report["results"] if r["policy"] in ("conservative", "adaptive_safe"))
     report["selective_active_parity_pass"] = all(
-        r["dense_parity_active_rows"] for r in report["results"] if r["policy"] == "selective")
+        r["dense_parity_active_rows"] for r in report["results"] if r["policy"] in ("selective", "adaptive_fast"))
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
-    print(f"Conservative dense parity: {report['conservative_parity_pass']}")
-    print(f"Selective active-row parity: {report['selective_active_parity_pass']}")
+    print(f"Conservative and adaptive-safe dense parity: {report['conservative_parity_pass']}")
+    print(f"Selective and adaptive-fast active-row parity: {report['selective_active_parity_pass']}")
     print(f"Saved: {args.output.resolve()}")
     if not report["conservative_parity_pass"] or not report["selective_active_parity_pass"]:
         raise SystemExit("Numerical validation failed; inspect JSON report.")

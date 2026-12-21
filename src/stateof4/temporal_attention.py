@@ -83,33 +83,40 @@ class TemporalAttention:
     def __call__(self, temporal: TemporalTensor, *, force_refresh: bool = False) -> AttentionFrame:
         return self.forward(temporal, force_refresh=force_refresh)
 
+    def _validate_input(self, temporal):
+        torch = self._torch
+        module = self.attention
+        if module.training or module.out_proj.training:
+            raise ValueError("attention must remain in eval mode")
+        if not isinstance(temporal, TemporalTensor):
+            raise TypeError("expected a TemporalTensor")
+        x, mask = temporal.features, temporal.active_mask
+        d = module.embed_dim
+        if (not isinstance(x, torch.Tensor) or x.ndim != 2
+                or x.shape[1] != d or not x.shape[0] or not x.is_floating_point()):
+            raise ValueError("features must be a nonempty floating tensor [N, embed_dim]")
+        n = x.shape[0]
+        gh, gw = temporal.grid_shape
+        if gh <= 0 or gw <= 0 or gh * gw != n:
+            raise ValueError("grid shape must match feature rows")
+        if (not isinstance(mask, torch.Tensor) or mask.shape != (n,)
+                or mask.dtype != torch.bool or mask.device != x.device):
+            raise ValueError("active_mask must be a bool tensor [N] on the feature device")
+        for param in module.parameters():
+            if param.device != x.device or param.dtype != x.dtype:
+                raise ValueError("attention parameters must match feature device and dtype")
+        signature = (tuple(x.shape), temporal.grid_shape, x.device, x.dtype)
+        if self._signature is not None and self._signature != signature:
+            raise ValueError("stream shape/device/dtype changed; reset before a new stream")
+        return x, mask, signature
+
     def forward(self, temporal: TemporalTensor, *, force_refresh: bool = False) -> AttentionFrame:
         torch = self._torch
         F = torch.nn.functional
         module = self.attention
         try:
-            if module.training or module.out_proj.training:
-                raise ValueError("attention must remain in eval mode")
-            if not isinstance(temporal, TemporalTensor):
-                raise TypeError("expected a TemporalTensor")
-            x, mask = temporal.features, temporal.active_mask
-            d = module.embed_dim
-            if (not isinstance(x, torch.Tensor) or x.ndim != 2
-                    or x.shape[1] != d or not x.shape[0] or not x.is_floating_point()):
-                raise ValueError("features must be a nonempty floating tensor [N, embed_dim]")
-            n = x.shape[0]
-            gh, gw = temporal.grid_shape
-            if gh <= 0 or gw <= 0 or gh * gw != n:
-                raise ValueError("grid shape must match feature rows")
-            if (not isinstance(mask, torch.Tensor) or mask.shape != (n,)
-                    or mask.dtype != torch.bool or mask.device != x.device):
-                raise ValueError("active_mask must be a bool tensor [N] on the feature device")
-            for param in module.parameters():
-                if param.device != x.device or param.dtype != x.dtype:
-                    raise ValueError("attention parameters must match feature device and dtype")
-            signature = (tuple(x.shape), temporal.grid_shape, x.device, x.dtype)
-            if self._signature is not None and self._signature != signature:
-                raise ValueError("stream shape/device/dtype changed; reset before a new stream")
+            x, mask, signature = self._validate_input(temporal)
+            n, d = x.shape
 
             # Disable autocast so cached projections always use the input dtype.
             with torch.no_grad(), torch.autocast(device_type=x.device.type, enabled=False):

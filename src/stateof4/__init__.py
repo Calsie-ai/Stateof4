@@ -6,6 +6,7 @@ from .information import InformationExtractor, TemporalEvent, FrameObservation
 from .llm_adapter import LLMAdapter, LLMContext
 from .tensor_adapter import TensorAdapter, TemporalTensor
 from .temporal_attention import TemporalAttention, AttentionFrame
+from .adaptive_attention import AdaptiveTemporalAttention, AdaptiveAttentionPolicy, AdaptiveAttentionFrame
 
 __version__ = "0.5.0.dev0"
-__all__ = ["State", "TemporalState", "AND", "OR", "NOT", "XOR", "TemporalGate", "GateResult", "TorchPatchEncoder", "EncodedFrame", "InformationExtractor", "TemporalEvent", "FrameObservation", "LLMAdapter", "LLMContext", "TensorAdapter", "TemporalTensor", "TemporalAttention", "AttentionFrame"]
+__all__ = ["State", "TemporalState", "AND", "OR", "NOT", "XOR", "TemporalGate", "GateResult", "TorchPatchEncoder", "EncodedFrame", "InformationExtractor", "TemporalEvent", "FrameObservation", "LLMAdapter", "LLMContext", "TensorAdapter", "TemporalTensor", "TemporalAttention", "AttentionFrame", "AdaptiveTemporalAttention", "AdaptiveAttentionPolicy", "AdaptiveAttentionFrame"]

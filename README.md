@@ -151,6 +151,22 @@ This does not automatically accelerate an arbitrary pretrained transformer.
 For reproducible small CPU timing, numerical error and cache comparisons,
 see [attention benchmark](docs/benchmark_attention.md).
 
+### Adaptive attention
+
+```python
+from stateof4 import AdaptiveTemporalAttention, AdaptiveAttentionPolicy
+
+adaptive = AdaptiveTemporalAttention(mha, policy=AdaptiveAttentionPolicy(
+    allow_approximate=True))
+result = adaptive(temporal)
+print(result.policy, result.query_rows, result.kv_rows)
+```
+
+Adaptive dispatch chooses native dense, conservative, or selective attention
+from the refresh-mask fraction and token count. Approximation is opt-in.
+See [adaptive attention](docs/adaptive_attention.md) for switching rules,
+cache correctness, limitations and benchmark instructions.
+
 ## Vision application
 
 The existing DINOv2 engine combines camera translation estimation, RGB hysteresis, time-dependent pixel activity, spatial patch gating, attention-level KV reuse, and fallback to native dense inference.

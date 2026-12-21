@@ -20,18 +20,21 @@ Method order rotates between repetitions.
 
 The runner compares native dense MultiheadAttention, conservative
 TemporalAttention (all queries on change, selective KV projection), and
-approximate TemporalAttention (active queries, selective KV projection).
-It prints summaries and saves `attention_benchmark.json`, including
+approximate TemporalAttention (active queries, selective KV projection),
+plus adaptive-safe (dense/conservative) and adaptive-fast
+(dense/conservative/selective). See [adaptive attention](adaptive_attention.md)
+for the provisional thresholds and dispatch rules. It prints summaries and saves `attention_benchmark.json`, including
 per-frame counters, error and mean latency, CPU configuration, package and
-PyTorch versions. Conservative dense parity and selective active-row parity
-must pass at rtol=1e-5, atol=1e-6. Approximate reused rows need not match.
+PyTorch versions. Conservative/adaptive-safe dense parity and selective/adaptive-fast
+active-row parity must pass at rtol=1e-5, atol=1e-6. Approximate reused rows need not match.
 
 Measured metrics: mean/median/p95 attention-call latency, cold and post-cold
 latency, mean-latency speed ratio, RMSE, max absolute error, relative L2,
 mean row cosine, dense-parity checks. Logical counters: Q rows, K/V rows,
 query-key pairs per head, full refreshes, pair and K/V row reduction.
 Memory accounting: persistent attention K/V/output tensor payload and
-additional input temporal metadata bytes, not peak RAM, actual allocator
+additional input temporal metadata bytes, including final and maximum
+persistent cache payload during a stream, not peak RAM, actual allocator
 capacity, model weights or total memory. Timings include wrapper overhead
 and output clones, exclude input preparation, gate and feature extraction.
 Short CPU timings vary by system load and implementation/kernel; do not
