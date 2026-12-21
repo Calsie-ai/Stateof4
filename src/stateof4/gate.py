@@ -43,7 +43,10 @@ class TemporalGate:
 
     Each patch tracks motion onset (1-), settling activity (1), motion offset
     (0-), or settled inactivity (0). Changing patches, pending patches,
-    cache-reference differences and overdue refreshes schedule recomputation.
+    cache-reference differences and overdue refreshes schedule recomputation
+    by default. Decoupled policies advance the same motion states independently
+    of cache refresh: 'decoupled' uses reference drift and age, while
+    'decoupled_exact' refreshes on any pixel difference from the reference.
 
     The caller MUST refresh the cache for all active patches before the next
     update. If refresh fails, reset the gate and discard the model cache.
@@ -58,6 +61,7 @@ class TemporalGate:
         deactivation_threshold: float = 9.0,
         min_activity_fraction: float = 0.06,
         max_reuse_ms: float = 1000.0,
+        refresh_policy: str = "coupled",
     ):
         if isinstance(resolution, int):
             resolution = (resolution, resolution)
@@ -80,6 +84,8 @@ class TemporalGate:
             raise ValueError("thresholds must satisfy 0 <= low < high <= 255")
         if not 0 < min_activity_fraction <= 1:
             raise ValueError("min_activity_fraction must be in (0, 1]")
+        if refresh_policy not in ("coupled", "decoupled", "decoupled_exact"):
+            raise ValueError("refresh_policy must be coupled, decoupled or decoupled_exact")
         try:
             import numpy as np
         except ImportError as exc:
@@ -93,6 +99,7 @@ class TemporalGate:
         self.deactivation_threshold = float(deactivation_threshold)
         self.min_activity_fraction = float(min_activity_fraction)
         self.max_reuse_ms = float(max_reuse_ms)
+        self.refresh_policy = refresh_policy
         self.reset()
 
     def reset(self):
@@ -140,8 +147,21 @@ class TemporalGate:
             self._remaining = np.where(changed, self.persistence_ms, np.maximum(0, self._remaining - dt_ms))
             self._target = target
             self._age += dt_ms
-            drift = self._density(frame, self._reference, self.activation_threshold) >= self.min_activity_fraction
-            active = target | changed | (self._remaining > 0) | drift | (self._age >= self.max_reuse_ms)
+            # Temporal states depend only on consecutive observations. Cache
+            # validity depends on the last *refreshed* pixels, not the state.
+            overdue = self._age >= self.max_reuse_ms
+            if self.refresh_policy == "decoupled_exact":
+                difference = frame != self._reference
+                if difference.ndim == 3:
+                    difference = difference.any(axis=2)
+                h, w = shape
+                p = self.patch_size
+                drift = difference.reshape(h, p, w, p).any(axis=(1, 3))
+            else:
+                drift = self._density(frame, self._reference, self.activation_threshold) >= self.min_activity_fraction
+            active = drift | overdue
+            if self.refresh_policy == "coupled":
+                active = active | target | changed | (self._remaining > 0)
             if force_refresh:
                 active[:] = True
             p = self.patch_size

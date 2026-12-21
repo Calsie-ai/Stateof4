@@ -71,6 +71,12 @@ print(result.active_mask, result.reusable_tokens, result.pruning_ratio)
 
 The gate identifies patches eligible for approximation through cache reuse. It does not automatically accelerate arbitrary models. See [integration documentation](docs/temporal_gate.md) and a [tiny independent-patch cache example](examples/temporal_gate.py). Reset the gate and cache together if a scheduled update fails.
 
+For v0.5.0 development, choose `refresh_policy="decoupled_exact"` to
+refresh features only on actual patch pixel changes or explicit/periodic
+refreshes while independently advancing temporal states. A threshold-based
+`decoupled` option is also available. See [decoupled computation](docs/decoupled_computation.md)
+for semantics, comparison with binary caching and the tiny NumPy benchmark.
+
 ## Selective PyTorch patch encoder (v0.3.0, experimental)
 
 ```python
