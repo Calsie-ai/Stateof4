@@ -19,7 +19,7 @@ import torch
 from stateof4 import (
     __version__, TemporalGate, GateResult, TorchPatchEncoder, TensorAdapter,
     TemporalTensor, TemporalAttention, AdaptiveTemporalAttention, AdaptiveAttentionPolicy,
-    TorchTemporalGate, TorchNativePatchEncoder,
+    TorchTemporalGate, TorchNativePatchEncoder, TimedAdaptiveTemporalAttention,
 )
 
 from stateof4.torch_native import TorchBinaryReferenceGate
@@ -27,7 +27,9 @@ from stateof4.torch_native import TorchBinaryReferenceGate
 BASE_MODES = ("dense", "binary_threshold", "coupled", "decoupled",
               "binary_exact", "decoupled_exact", "adaptive_exact")
 MODES = BASE_MODES + ("native_coupled", "native_decoupled", "native_exact", "native_adaptive_exact",
-                      "native_binary_threshold", "native_binary_exact")
+                      "native_binary_threshold", "native_binary_exact",
+                      "native_adaptive_decoupled", "native_hysteresis_decoupled", "native_timed_decoupled",
+                      "native_hysteresis_exact", "native_timed_exact")
 
 
 class BinaryReferenceGate(TemporalGate):
@@ -80,7 +82,7 @@ def choose_video():
 
 
 class Pipeline:
-    def __init__(self, mode, projection, mha, size, patch, device):
+    def __init__(self, mode, projection, mha, size, patch, device, dwell_ms=100.):
         self.mode, self.projection, self.mha, self.device = mode, projection, mha, device
         self.n = (size // patch) ** 2
         self.encoder = self.attention = None
@@ -89,12 +91,22 @@ class Pipeline:
         if self.native:
             policy = {"native_coupled": "coupled", "native_decoupled": "decoupled",
                       "native_exact": "decoupled_exact", "native_adaptive_exact": "decoupled_exact",
-                      "native_binary_threshold": "decoupled", "native_binary_exact": "decoupled_exact"}[mode]
+                      "native_binary_threshold": "decoupled", "native_binary_exact": "decoupled_exact",
+                      "native_adaptive_decoupled": "decoupled", "native_hysteresis_decoupled": "decoupled",
+                      "native_timed_decoupled": "decoupled", "native_hysteresis_exact": "decoupled_exact",
+                      "native_timed_exact": "decoupled_exact"}[mode]
             gate_type = TorchBinaryReferenceGate if mode.startswith("native_binary_") else TorchTemporalGate
             gate = gate_type(size, patch, refresh_policy=policy, device=device)
             self.encoder = TorchNativePatchEncoder.from_conv2d(projection, gate)
-            self.attention = (AdaptiveTemporalAttention(mha, policy=AdaptiveAttentionPolicy(
-                allow_approximate=True)) if mode == "native_adaptive_exact" else TemporalAttention(mha))
+            if mode.startswith(("native_timed_", "native_hysteresis_")):
+                dwell = 0. if mode.startswith("native_hysteresis_") else dwell_ms
+                self.attention = TimedAdaptiveTemporalAttention(mha, policy=AdaptiveAttentionPolicy(
+                    allow_approximate=True), enter_ms=dwell, exit_ms=dwell)
+            elif mode.startswith("native_adaptive_"):
+                self.attention = AdaptiveTemporalAttention(mha, policy=AdaptiveAttentionPolicy(
+                    allow_approximate=True))
+            else:
+                self.attention = TemporalAttention(mha)
         elif mode != "dense":
             policy = "decoupled_exact" if mode == "adaptive_exact" else mode
             self.binary = mode.startswith("binary_")
@@ -118,7 +130,8 @@ class Pipeline:
             # One raw-frame transfer. The gate, metadata and feature cache
             # remain device-resident; no TensorAdapter NumPy conversion.
             tensor = self.encoder.encode(torch.from_numpy(frame).to(self.device), dt)
-            out = self.attention(tensor)
+            out = (self.attention(tensor, dt) if isinstance(self.attention, TimedAdaptiveTemporalAttention)
+                   else self.attention(tensor))
             return (tensor.features, out.features, self.encoder.last_computed_tokens,
                     out.query_rows, out.kv_rows, getattr(out, "policy", "conservative"),
                     tensor.active_mask.reshape(tensor.grid_shape))
@@ -169,12 +182,15 @@ def main():
     parser.add_argument("--dim", type=int, default=128)
     parser.add_argument("--heads", type=int, default=4)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--dwell-ms", type=float, default=100., help="High/low mode persistence for timed policies")
     parser.add_argument("--modes", nargs="+", choices=MODES, default=list(BASE_MODES))
     parser.add_argument("--output", type=Path, default=Path("video_pipeline_benchmark.json"))
     args = parser.parse_args()
     if (min(args.frames, args.stride, args.size, args.patch, args.dim, args.heads, args.threads) < 1
             or args.size % args.patch or args.dim % args.heads):
         parser.error("positive dimensions/counts required; size divisible by patch and dim by heads")
+    if not math.isfinite(args.dwell_ms) or args.dwell_ms < 0:
+        parser.error("dwell-ms must be finite and nonnegative")
     if args.modes.count("dense") != 1 or len(set(args.modes)) != len(args.modes):
         parser.error("include dense once and no duplicate modes")
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -223,9 +239,9 @@ def main():
                 if pipelines is None:
                     # Warm every path on this frame, then discard every cache.
                     for mode in args.modes:
-                        Pipeline(mode, projection, mha, args.size, args.patch, device).run(frame, 0.)
+                        Pipeline(mode, projection, mha, args.size, args.patch, device, args.dwell_ms).run(frame, 0.)
                     sync(device)
-                    pipelines = {m: Pipeline(m, projection, mha, args.size, args.patch, device)
+                    pipelines = {m: Pipeline(m, projection, mha, args.size, args.patch, device, args.dwell_ms)
                                  for m in args.modes}
                 dt = 0. if processed == 0 else 1000. * args.stride / fps
                 order = args.modes[processed % len(args.modes):] + args.modes[:processed % len(args.modes)]
@@ -253,6 +269,11 @@ def main():
                     s["frames"][-1].update(patch_rows=int(patch_rows), query_rows=int(q), kv_rows=int(kv),
                         dispatch=dispatch, feature_rmse=df.square().mean().sqrt().item(),
                         attention_rmse=dy.square().mean().sqrt().item())
+                    controller = getattr(pipelines[mode].attention, "controller", None)
+                    if controller is not None:
+                        s["frames"][-1].update(control_state=controller.state.state.value,
+                                               control_remaining_ms=controller.state.remaining_ms,
+                                               committed_dense=controller.committed_dense)
                 for binary, decoupled in (("binary_threshold", "decoupled"),
                                            ("binary_exact", "decoupled_exact"),
                                            ("coupled", "native_coupled"),
@@ -260,7 +281,12 @@ def main():
                                            ("decoupled_exact", "native_exact"),
                                            ("decoupled_exact", "native_adaptive_exact"),
                                            ("native_binary_threshold", "native_decoupled"),
-                                           ("native_binary_exact", "native_exact")):
+                                           ("native_binary_exact", "native_exact"),
+                                           ("native_decoupled", "native_adaptive_decoupled"),
+                                           ("native_decoupled", "native_hysteresis_decoupled"),
+                                           ("native_decoupled", "native_timed_decoupled"),
+                                           ("native_exact", "native_hysteresis_exact"),
+                                           ("native_exact", "native_timed_exact")):
                     if binary in outputs and decoupled in outputs:
                         a, b = outputs[binary][-1], outputs[decoupled][-1]
                         if isinstance(a, torch.Tensor):
@@ -283,11 +309,14 @@ def main():
     if not processed:
         raise SystemExit("No frames decoded.")
     baseline = statistics.mean(f["pipeline_ms"] for f in stats["dense"]["frames"])
-    print("\nMode                 mean ms    speedup    patch reuse   pair saving   output RMSE")
+    print("\nMode                 mean ms    speedup    patch reuse   pair saving   output RMSE   switches  dense switches")
     total = n * processed
     for mode, s in stats.items():
         records = s["frames"]
         timings = [f["pipeline_ms"] for f in records]
+        s["policy_switches"] = sum(a["dispatch"] != b["dispatch"] for a,b in zip(records, records[1:]))
+        s["dense_boundary_switches"] = sum((a["dispatch"] == "dense") != (b["dispatch"] == "dense")
+                                           for a,b in zip(records, records[1:]))
         s["mean_ms"] = statistics.mean(timings)
         s["median_ms"] = statistics.median(timings)
         s["p95_ms"] = p95(timings)
@@ -298,13 +327,14 @@ def main():
         s["feature_rmse"] = math.sqrt(s.pop("feature_sq") / s["elements"])
         s["output_rmse"] = math.sqrt(s.pop("output_sq") / s["elements"])
         print(f'{mode:20s} {s["mean_ms"]:9.3f} {s["speedup_vs_dense"]:8.2f}x '
-              f'{s["patch_reuse_fraction"]:10.2%} {s["attention_pair_reduction_fraction"]:12.2%} {s["output_rmse"]:12.6g}')
+              f'{s["patch_reuse_fraction"]:10.2%} {s["attention_pair_reduction_fraction"]:12.2%} {s["output_rmse"]:12.6g} {s["policy_switches"]:8d} {s["dense_boundary_switches"]:14d}')
     report = {
         "stateof4_version": __version__, "torch_version": torch.__version__,
         "device": str(device), "hardware": torch.cuda.get_device_name(device) if device.type == "cuda" else platform.processor(),
         "platform": platform.platform(), "threads": args.threads, "video": Path(video).name,
         "nominal_fps": fps, "stride": args.stride, "processed_frames": processed,
         "size": args.size, "patch": args.patch, "tokens": n, "feature_dim": args.dim, "heads": args.heads,
+        "controller_dwell_ms": args.dwell_ms,
         "mean_selected_decode_resize_ms": t_decode / processed,
         "scope": "real video, untrained fixed random-weight patch projection plus one self-attention layer",
         "timing_scope": "patch-to-attention pipeline, including gate, transfers, metadata, copies; excludes decode/resize, warmup and error checks",

@@ -67,32 +67,34 @@ class AdaptiveTemporalAttention(TemporalAttention):
         super().reset()
         self._last_policy = None
 
-    def forward(self, temporal, *, force_refresh: bool = False) -> AdaptiveAttentionFrame:
+    def _execute(self, temporal, x, signature, choice, force_refresh):
         torch = self._torch
+        n = int(x.shape[0])
+        if choice == "dense":
+            # Invalidate the attention cache, not a subclass's mode controller.
+            TemporalAttention.reset(self)
+            with torch.no_grad(), torch.autocast(device_type=x.device.type, enabled=False):
+                axis = 0 if self.attention.batch_first else 1
+                batch = x.unsqueeze(axis)
+                y, _ = self.attention(batch, batch, batch, need_weights=False)
+                y = y.squeeze(axis).detach()
+            self._signature = signature
+            self._last_policy = choice
+            return AdaptiveAttentionFrame(y, n, n, True, choice)
+
+        # Selective outputs can be stale even at unchanged input rows.
+        transition_refresh = self._last_policy == "selective" and choice == "conservative"
+        self.selective_queries = choice == "selective"
+        result = super().forward(temporal, force_refresh=force_refresh or transition_refresh)
+        self._last_policy = choice
+        return AdaptiveAttentionFrame(result.features, result.query_rows,
+                                      result.kv_rows, result.full_refresh, choice)
+
+    def forward(self, temporal, *, force_refresh: bool = False) -> AdaptiveAttentionFrame:
         try:
             x, mask, signature = self._validate_input(temporal)
-            n = int(x.shape[0])
-            choice = self.policy.choose(n, int(mask.sum().item()))
-            if choice == "dense":
-                # Native optimized dense path; never leave partially stale cached outputs.
-                self.reset()
-                with torch.no_grad(), torch.autocast(device_type=x.device.type, enabled=False):
-                    axis = 0 if self.attention.batch_first else 1
-                    batch = x.unsqueeze(axis)
-                    y, _ = self.attention(batch, batch, batch, need_weights=False)
-                    y = y.squeeze(axis).detach()
-                self._signature = signature
-                self._last_policy = choice
-                return AdaptiveAttentionFrame(y, n, n, True, choice)
-
-            # Selective outputs may be stale even for inactive rows. Restore
-            # dense semantics before a conservative result is returned.
-            transition_refresh = self._last_policy == "selective" and choice == "conservative"
-            self.selective_queries = choice == "selective"
-            result = super().forward(temporal, force_refresh=force_refresh or transition_refresh)
-            self._last_policy = choice
-            return AdaptiveAttentionFrame(result.features, result.query_rows,
-                                          result.kv_rows, result.full_refresh, choice)
+            choice = self.policy.choose(int(x.shape[0]), int(mask.sum().item()))
+            return self._execute(temporal, x, signature, choice, force_refresh)
         except Exception:
             self.reset()
             raise

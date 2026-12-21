@@ -173,6 +173,13 @@ from the refresh-mask fraction and token count. Approximation is opt-in.
 See [adaptive attention](docs/adaptive_attention.md) for switching rules,
 cache correctness, limitations and benchmark instructions.
 
+### Time-dependent adaptive switching
+
+`TimedAdaptiveTemporalAttention` uses a separate four-state mode controller
+with elapsed-time settling before switching between cached and native
+dense attention. Its zero-dwell binary hysteresis control and instantaneous
+adaptive baseline are benchmarkable. See [timed attention](docs/timed_attention.md).
+
 ## Vision application
 
 The existing DINOv2 engine combines camera translation estimation, RGB hysteresis, time-dependent pixel activity, spatial patch gating, attention-level KV reuse, and fallback to native dense inference.
