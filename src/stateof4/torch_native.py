@@ -94,6 +94,24 @@ class TorchTemporalGate(TemporalGate):
     def _changed_pixels(self, difference, threshold):
         return (difference > threshold).flatten(1).sum(dim=1) >= self._minimum_pixels
 
+    def _refresh_reference(self, rows, dt_ms, force_refresh, required=None):
+        # Shared by the matched binary reference and four-state gate.
+        torch = self._torch
+        age = self._age + dt_ms
+        if self.refresh_policy == "decoupled_exact":
+            drift = (rows != self._reference).flatten(1).any(dim=1)
+        else:
+            ref_delta = (rows.to(torch.int16) - self._reference.to(torch.int16)).abs().amax(dim=1)
+            drift = self._changed_pixels(ref_delta, self.activation_threshold)
+        active = drift | (age >= self.max_reuse_ms)
+        if required is not None:
+            active = active | required
+        if force_refresh:
+            active = torch.ones_like(active)
+        self._reference = torch.where(active.view(-1, 1, 1, 1), rows, self._reference)
+        self._age = torch.where(active, 0., age)
+        return active
+
     def update(self, frame, dt_ms: float, *, force_refresh: bool = False) -> TorchGateResult:
         torch = self._torch
         if not math.isfinite(dt_ms) or dt_ms < 0:
@@ -116,26 +134,55 @@ class TorchTemporalGate(TemporalGate):
                 self._remaining = torch.where(changed, self.persistence_ms,
                                              (self._remaining - dt_ms).clamp_min(0.))
                 self._target = target
-                age = self._age + dt_ms
-                if self.refresh_policy == "decoupled_exact":
-                    drift = (rows != self._reference).flatten(1).any(dim=1)
-                else:
-                    ref_delta = (rows.to(torch.int16) - self._reference.to(torch.int16)).abs().amax(dim=1)
-                    drift = self._changed_pixels(ref_delta, self.activation_threshold)
-                active = drift | (age >= self.max_reuse_ms)
-                if self.refresh_policy == "coupled":
-                    active = active | target | changed | (self._remaining > 0)
-                if force_refresh:
-                    active = torch.ones_like(active)
-                # No dynamic index extraction for cache-reference updates.
-                self._reference = torch.where(active.view(-1, 1, 1, 1), rows, self._reference)
-                self._age = torch.where(active, 0., age)
+                required = (target | changed | (self._remaining > 0)
+                            if self.refresh_policy == "coupled" else None)
+                active = self._refresh_reference(rows, dt_ms, force_refresh, required)
             self._previous = rows
             self._layout = layout
             codes = self._target.to(torch.uint8) + 2 * (self._remaining > 0).to(torch.uint8)
             # Timer snapshots remain independent of subsequent updates.
             return TorchGateResult(active.reshape(self.grid_shape), codes.reshape(self.grid_shape),
                 self._remaining.reshape(self.grid_shape).clone(), self._age.reshape(self.grid_shape).clone())
+
+
+class TorchBinaryReferenceGate(TorchTemporalGate):
+    """Matched benchmark control: refresh from reference pixels and age only.
+
+    No motion state or transition countdown is calculated. Dummy zero state
+    and timer tensors exist solely to fit the native encoder interface;
+    they do not describe actual temporal semantics. This is a research
+    comparison control, not a replacement for four-state extraction.
+    """
+
+    def __init__(self, *args, refresh_policy="decoupled", **kwargs):
+        if refresh_policy not in ("decoupled", "decoupled_exact"):
+            raise ValueError("binary reference supports decoupled or decoupled_exact only")
+        super().__init__(*args, refresh_policy=refresh_policy, **kwargs)
+
+    def reset(self):
+        super().reset()
+        self._binary_codes = self._binary_remaining = None
+
+    def update(self, frame, dt_ms: float, *, force_refresh: bool = False) -> TorchGateResult:
+        torch = self._torch
+        if not math.isfinite(dt_ms) or dt_ms < 0:
+            raise ValueError("dt_ms must be finite and nonnegative")
+        with torch.no_grad():
+            rows, layout = self._patches(frame)
+            n = rows.shape[0]
+            if self._reference is None:
+                self._reference = rows
+                self._age = torch.zeros(n, dtype=torch.float64, device=rows.device)
+                self._binary_codes = torch.zeros(self.grid_shape, dtype=torch.uint8, device=rows.device)
+                self._binary_remaining = torch.zeros(self.grid_shape, dtype=torch.float64, device=rows.device)
+                active = torch.ones(n, dtype=torch.bool, device=rows.device)
+            else:
+                active = self._refresh_reference(rows, dt_ms, force_refresh)
+            # Needed by the shared native patch encoder.
+            self._previous = rows
+            self._layout = layout
+            return TorchGateResult(active.reshape(self.grid_shape), self._binary_codes,
+                self._binary_remaining, self._age.reshape(self.grid_shape).clone())
 
 
 class TorchNativePatchEncoder(TorchPatchEncoder):

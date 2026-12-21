@@ -196,6 +196,8 @@ metadata, cache and patch selection in PyTorch on the input device.
 The native encoder returns a TemporalTensor directly, ready for temporal
 attention. See [native tensor execution](docs/torch_native.md) for usage,
 matched NumPy/device parity testing and the opt-in video benchmark.
+Matched native binary controls allow isolating the overhead of four-state
+metadata without conflating CPU and GPU cache implementation.
 
 ## Evidence and limitations
 

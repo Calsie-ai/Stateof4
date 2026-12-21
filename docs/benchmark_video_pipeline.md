@@ -21,7 +21,7 @@ is unavailable, or start with --frames 60. The default resolution is
 A large configuration may take considerable time or memory; Ctrl+C stops it.
 The runner does not change the installed package.
 
-Seven methods are compared by default (four optional device-native modes
+Seven methods are compared by default (six optional device-native modes
 are described in [torch_native.md](torch_native.md)):
 
 - Native dense patch projection and dense attention.
@@ -36,6 +36,9 @@ Same decoded frame, projection weights, attention weights and dimensions
 for each method. Binary baselines omit four-state calculation and metadata
 conversion, but use the same patch encoder and attention cache. Matched
 binary and decoupled masks are asserted equal when both modes are present.
+The optional native_binary_threshold/native_binary_exact controls share the
+native four-state refresh and feature paths without temporal calculations;
+matched native output parity is also checked.
 The video is decoded once, then all policies process each frame in rotating
 order. A warmup is discarded before timing. CUDA synchronization is included
 for accurate per-method wall time. All pipelines share weights but retain

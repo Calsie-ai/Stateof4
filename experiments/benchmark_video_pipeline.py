@@ -22,9 +22,12 @@ from stateof4 import (
     TorchTemporalGate, TorchNativePatchEncoder,
 )
 
+from stateof4.torch_native import TorchBinaryReferenceGate
+
 BASE_MODES = ("dense", "binary_threshold", "coupled", "decoupled",
               "binary_exact", "decoupled_exact", "adaptive_exact")
-MODES = BASE_MODES + ("native_coupled", "native_decoupled", "native_exact", "native_adaptive_exact")
+MODES = BASE_MODES + ("native_coupled", "native_decoupled", "native_exact", "native_adaptive_exact",
+                      "native_binary_threshold", "native_binary_exact")
 
 
 class BinaryReferenceGate(TemporalGate):
@@ -85,8 +88,10 @@ class Pipeline:
         self.binary = mode.startswith("binary_")
         if self.native:
             policy = {"native_coupled": "coupled", "native_decoupled": "decoupled",
-                      "native_exact": "decoupled_exact", "native_adaptive_exact": "decoupled_exact"}[mode]
-            gate = TorchTemporalGate(size, patch, refresh_policy=policy, device=device)
+                      "native_exact": "decoupled_exact", "native_adaptive_exact": "decoupled_exact",
+                      "native_binary_threshold": "decoupled", "native_binary_exact": "decoupled_exact"}[mode]
+            gate_type = TorchBinaryReferenceGate if mode.startswith("native_binary_") else TorchTemporalGate
+            gate = gate_type(size, patch, refresh_policy=policy, device=device)
             self.encoder = TorchNativePatchEncoder.from_conv2d(projection, gate)
             self.attention = (AdaptiveTemporalAttention(mha, policy=AdaptiveAttentionPolicy(
                 allow_approximate=True)) if mode == "native_adaptive_exact" else TemporalAttention(mha))
@@ -135,7 +140,8 @@ class Pipeline:
             return 0
         gate = self.encoder.gate
         arrays = [getattr(gate, k, None) for k in
-                  ("_previous", "_reference", "_target", "_remaining", "_age", "_zeros", "_states")]
+                  ("_previous", "_reference", "_target", "_remaining", "_age", "_zeros", "_states",
+                   "_binary_codes", "_binary_remaining")]
         tensors = [self.encoder._cache, self.attention._keys,
                    self.attention._values, self.attention._output]
         if self.native:
@@ -252,7 +258,9 @@ def main():
                                            ("coupled", "native_coupled"),
                                            ("decoupled", "native_decoupled"),
                                            ("decoupled_exact", "native_exact"),
-                                           ("decoupled_exact", "native_adaptive_exact")):
+                                           ("decoupled_exact", "native_adaptive_exact"),
+                                           ("native_binary_threshold", "native_decoupled"),
+                                           ("native_binary_exact", "native_exact")):
                     if binary in outputs and decoupled in outputs:
                         a, b = outputs[binary][-1], outputs[decoupled][-1]
                         if isinstance(a, torch.Tensor):
@@ -260,6 +268,13 @@ def main():
                         if isinstance(b, torch.Tensor):
                             b = b.cpu().numpy()
                         np.testing.assert_array_equal(a, b)
+                        if binary.startswith("native_binary_"):
+                            # Identical validity decisions should produce identical
+                            # patch and conservative attention outputs, within tolerance.
+                            torch.testing.assert_close(outputs[binary][0], outputs[decoupled][0],
+                                                       rtol=1e-5, atol=1e-6)
+                            torch.testing.assert_close(outputs[binary][1], outputs[decoupled][1],
+                                                       rtol=1e-5, atol=1e-6)
                 processed += 1
                 if processed % 10 == 0 or processed == args.frames:
                     print(f"Processed {processed}/{args.frames} frames across {len(args.modes)} modes", flush=True)
