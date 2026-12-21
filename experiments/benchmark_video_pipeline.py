@@ -20,6 +20,7 @@ from stateof4 import (
     __version__, TemporalGate, GateResult, TorchPatchEncoder, TensorAdapter,
     TemporalTensor, TemporalAttention, AdaptiveTemporalAttention, AdaptiveAttentionPolicy,
     TorchTemporalGate, TorchNativePatchEncoder, TimedAdaptiveTemporalAttention, ContextualTemporalAttention,
+    PackedTemporalAttention, CompiledTorchTemporalGate,
 )
 
 from stateof4.torch_native import TorchBinaryReferenceGate
@@ -30,7 +31,10 @@ MODES = BASE_MODES + ("native_coupled", "native_decoupled", "native_exact", "nat
                       "native_binary_threshold", "native_binary_exact",
                       "native_adaptive_decoupled", "native_hysteresis_decoupled", "native_timed_decoupled",
                       "native_hysteresis_exact", "native_timed_exact", "native_selective_exact",
-                      "native_selective_decoupled", "native_context_exact", "native_context_decoupled", "native_context_gate")
+                      "native_selective_decoupled", "native_context_exact", "native_context_decoupled", "native_context_gate",
+                      "native_binary_packed_threshold", "native_binary_packed_selective",
+                      "native_packed_decoupled", "native_packed_selective_decoupled",
+                      "native_compiled_packed_decoupled", "native_compiled_packed_selective_decoupled")
 
 
 class BinaryReferenceGate(TemporalGate):
@@ -97,11 +101,18 @@ class Pipeline:
                       "native_timed_decoupled": "decoupled", "native_hysteresis_exact": "decoupled_exact",
                       "native_timed_exact": "decoupled_exact", "native_selective_exact": "decoupled_exact",
                       "native_selective_decoupled": "decoupled", "native_context_exact": "decoupled_exact",
-                      "native_context_decoupled": "decoupled", "native_context_gate": "decoupled"}[mode]
-            gate_type = TorchBinaryReferenceGate if mode.startswith("native_binary_") else TorchTemporalGate
+                      "native_context_decoupled": "decoupled", "native_context_gate": "decoupled",
+                      "native_binary_packed_threshold": "decoupled", "native_binary_packed_selective": "decoupled",
+                      "native_packed_decoupled": "decoupled", "native_packed_selective_decoupled": "decoupled",
+                      "native_compiled_packed_decoupled": "decoupled",
+                      "native_compiled_packed_selective_decoupled": "decoupled"}[mode]
+            gate_type = (TorchBinaryReferenceGate if mode.startswith("native_binary_") else
+                         CompiledTorchTemporalGate if mode.startswith("native_compiled_") else TorchTemporalGate)
             gate = gate_type(size, patch, refresh_policy=policy, device=device)
             self.encoder = TorchNativePatchEncoder.from_conv2d(projection, gate)
-            if mode.startswith("native_context_"):
+            if "_packed_" in mode:
+                self.attention = PackedTemporalAttention(mha, selective_queries="selective" in mode)
+            elif mode.startswith("native_context_"):
                 self.attention = ContextualTemporalAttention(mha,
                     output_tolerance=context_tolerance if mode == "native_context_gate" else 0.)
             elif mode.startswith("native_selective_"):
@@ -260,7 +271,16 @@ def main():
                 if pipelines is None:
                     # Warm every path on this frame, then discard every cache.
                     for mode in args.modes:
-                        Pipeline(mode, projection, mha, args.size, args.patch, device, args.dwell_ms, args.context_tolerance).run(frame, 0.)
+                        warm = Pipeline(mode, projection, mha, args.size, args.patch, device,
+                                        args.dwell_ms, args.context_tolerance)
+                        warm.run(frame, 0.)
+                        if mode.startswith("native_compiled_"):
+                            print(f"Compiling gate for {mode} (excluded from timing)...", flush=True)
+                            warm.run(frame, 1000. * args.stride / fps)
+                            # Warm the steady-state non-aliasing reference as well.
+                            warm.run(frame, 1000. * args.stride / fps)
+                            sync(device)
+                        del warm
                     sync(device)
                     pipelines = {m: Pipeline(m, projection, mha, args.size, args.patch, device, args.dwell_ms, args.context_tolerance)
                                  for m in args.modes}
@@ -329,6 +349,26 @@ def main():
                                                        rtol=1e-5, atol=1e-6)
                             torch.testing.assert_close(outputs[binary][1], outputs[decoupled][1],
                                                        rtol=1e-5, atol=1e-6)
+                # Compare packed/compiled paths to matched policies, not just dense.
+                for reference_mode, optimized_mode in (
+                    ("native_binary_threshold", "native_binary_packed_threshold"),
+                    ("native_decoupled", "native_packed_decoupled"),
+                    ("native_selective_decoupled", "native_packed_selective_decoupled"),
+                    ("native_binary_packed_threshold", "native_packed_decoupled"),
+                    ("native_binary_packed_selective", "native_packed_selective_decoupled"),
+                    ("native_packed_decoupled", "native_compiled_packed_decoupled"),
+                    ("native_packed_selective_decoupled", "native_compiled_packed_selective_decoupled"),
+                ):
+                    if reference_mode in outputs and optimized_mode in outputs:
+                        a, b = outputs[reference_mode], outputs[optimized_mode]
+                        torch.testing.assert_close(a[-1], b[-1], rtol=0, atol=0)
+                        assert a[2:5] == b[2:5], (reference_mode, optimized_mode, "row counts")
+                        torch.testing.assert_close(a[0], b[0], rtol=1e-5, atol=1e-6)
+                        torch.testing.assert_close(a[1], b[1], rtol=1e-4, atol=2e-6)
+                        if optimized_mode.startswith("native_compiled_"):
+                            gate_a, gate_b = pipelines[reference_mode].encoder.gate, pipelines[optimized_mode].encoder.gate
+                            for attr in ("_target", "_remaining", "_age", "_reference"):
+                                torch.testing.assert_close(getattr(gate_a, attr), getattr(gate_b, attr), rtol=0, atol=0)
                 for context_mode, reference_mode in (
                     ("native_context_exact", "native_exact"),
                     ("native_context_decoupled", "native_decoupled"),

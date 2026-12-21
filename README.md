@@ -213,6 +213,12 @@ or values change, with an optional four-state contextual output gate.
 See [contextual attention](docs/contextual_attention.md) for the repair
 identity, limitations and real-video comparison.
 
+## Packed projection and compiled gate (experimental)
+
+Test fewer Q/K/V projection calls and an opt-in graph-compiled native
+gate against matched binary controls. See [packed execution](docs/packed_execution.md)
+for local video benchmark commands, parity checks, and limitations.
+
 ## Evidence and limitations
 
 See [reproduction notes](docs/reproduction.md). The software demonstrates a prototype, not peer-reviewed proof of speedup, memory or energy savings, physical four-state storage, or quantum behavior. Mask-inactive tokens are only candidates for reuse: dense fallback and cache initialization still run all tokens. Cached context can become stale, and parity with a dense model is not ground-truth accuracy.

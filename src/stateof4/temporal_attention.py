@@ -110,6 +110,23 @@ class TemporalAttention:
             raise ValueError("stream shape/device/dtype changed; reset before a new stream")
         return x, mask, signature
 
+    def _project_rows(self, x, active, q_rows):
+        """Project the scheduled rows; subclasses may change execution only."""
+        F = self._torch.nn.functional
+        module = self.attention
+        d = module.embed_dim
+        wq, wk, wv = module.in_proj_weight.split(d, dim=0)
+        bq, bk, bv = (module.in_proj_bias.split(d) if module.in_proj_bias is not None
+                      else (None, None, None))
+        k = v = q = None
+        if active.numel():
+            selected = x.index_select(0, active)
+            k = F.linear(selected, wk, bk)
+            v = F.linear(selected, wv, bv)
+        if q_rows.numel():
+            q = F.linear(x.index_select(0, q_rows), wq, bq)
+        return q, k, v
+
     def forward(self, temporal: TemporalTensor, *, force_refresh: bool = False) -> AttentionFrame:
         torch = self._torch
         F = torch.nn.functional
@@ -126,22 +143,16 @@ class TemporalAttention:
                 a = active.numel()
                 q_rows = active if self.selective_queries or not a else all_rows
                 qn = q_rows.numel()
-                wq, wk, wv = module.in_proj_weight.split(d, dim=0)
-                bq, bk, bv = (module.in_proj_bias.split(d) if module.in_proj_bias is not None
-                              else (None, None, None))
+                q, k, v = self._project_rows(x, active, q_rows)
                 if a:
-                    selected = x.index_select(0, active)
-                    k = F.linear(selected, wk, bk)
-                    v = F.linear(selected, wv, bv)
                     if full:
-                        self._keys, self._values = k, v
+                        self._keys, self._values = k.contiguous(), v.contiguous()
                     else:
                         self._keys.index_copy_(0, active, k)
                         self._values.index_copy_(0, active, v)
                 if qn:
                     h = module.num_heads
                     hd = d // h
-                    q = F.linear(x.index_select(0, q_rows), wq, bq)
 
                     def heads(z):
                         return z.reshape(-1, h, hd).transpose(0, 1).unsqueeze(0)
@@ -162,3 +173,25 @@ class TemporalAttention:
             # Never retain a partially updated cache following a failure.
             self.reset()
             raise
+
+class PackedTemporalAttention(TemporalAttention):
+    """Same scheduling/cache policy with packed QKV or KV projections.
+
+    Reduces separate linear calls; does not promise a fused CUDA kernel.
+    Numerical results can differ slightly due to floating-point execution.
+    """
+
+    def _project_rows(self, x, active, q_rows):
+        F = self._torch.nn.functional
+        module = self.attention
+        d = module.embed_dim
+        weight, bias = module.in_proj_weight, module.in_proj_bias
+        if not active.numel():
+            return None, None, None
+        selected = x.index_select(0, active)
+        # Scheduler guarantees equal row order when the row counts match.
+        if active.numel() == q_rows.numel():
+            return F.linear(selected, weight, bias).split(d, dim=-1)
+        k, v = F.linear(selected, weight[d:], None if bias is None else bias[d:]).split(d, dim=-1)
+        q = F.linear(x.index_select(0, q_rows), weight[:d], None if bias is None else bias[:d])
+        return q, k, v
