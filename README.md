@@ -148,6 +148,9 @@ See [temporal attention](docs/temporal_attention.md) for the CPU example,
 correctness conditions, limitations and operation-count interpretation.
 This does not automatically accelerate an arbitrary pretrained transformer.
 
+For reproducible small CPU timing, numerical error and cache comparisons,
+see [attention benchmark](docs/benchmark_attention.md).
+
 ## Vision application
 
 The existing DINOv2 engine combines camera translation estimation, RGB hysteresis, time-dependent pixel activity, spatial patch gating, attention-level KV reuse, and fallback to native dense inference.
