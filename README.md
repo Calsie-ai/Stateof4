@@ -189,6 +189,14 @@ For an opt-in real-video benchmark using a small local random-weight
 patch-and-attention model, see [video pipeline benchmark](docs/benchmark_video_pipeline.md).
 This is explicitly separate from the pretrained DINOv2 experiment.
 
+## Device-native tensor execution (v0.5.0 development)
+
+`TorchTemporalGate` and `TorchNativePatchEncoder` keep the four-state
+metadata, cache and patch selection in PyTorch on the input device.
+The native encoder returns a TemporalTensor directly, ready for temporal
+attention. See [native tensor execution](docs/torch_native.md) for usage,
+matched NumPy/device parity testing and the opt-in video benchmark.
+
 ## Evidence and limitations
 
 See [reproduction notes](docs/reproduction.md). The software demonstrates a prototype, not peer-reviewed proof of speedup, memory or energy savings, physical four-state storage, or quantum behavior. Mask-inactive tokens are only candidates for reuse: dense fallback and cache initialization still run all tokens. Cached context can become stale, and parity with a dense model is not ground-truth accuracy.

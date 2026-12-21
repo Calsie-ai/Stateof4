@@ -21,7 +21,8 @@ is unavailable, or start with --frames 60. The default resolution is
 A large configuration may take considerable time or memory; Ctrl+C stops it.
 The runner does not change the installed package.
 
-Seven methods are compared by default:
+Seven methods are compared by default (four optional device-native modes
+are described in [torch_native.md](torch_native.md)):
 
 - Native dense patch projection and dense attention.
 - Binary threshold reference cache with conservative attention.

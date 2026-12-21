@@ -19,10 +19,12 @@ import torch
 from stateof4 import (
     __version__, TemporalGate, GateResult, TorchPatchEncoder, TensorAdapter,
     TemporalTensor, TemporalAttention, AdaptiveTemporalAttention, AdaptiveAttentionPolicy,
+    TorchTemporalGate, TorchNativePatchEncoder,
 )
 
-MODES = ("dense", "binary_threshold", "coupled", "decoupled",
-         "binary_exact", "decoupled_exact", "adaptive_exact")
+BASE_MODES = ("dense", "binary_threshold", "coupled", "decoupled",
+              "binary_exact", "decoupled_exact", "adaptive_exact")
+MODES = BASE_MODES + ("native_coupled", "native_decoupled", "native_exact", "native_adaptive_exact")
 
 
 class BinaryReferenceGate(TemporalGate):
@@ -79,7 +81,16 @@ class Pipeline:
         self.mode, self.projection, self.mha, self.device = mode, projection, mha, device
         self.n = (size // patch) ** 2
         self.encoder = self.attention = None
-        if mode != "dense":
+        self.native = mode.startswith("native_")
+        self.binary = mode.startswith("binary_")
+        if self.native:
+            policy = {"native_coupled": "coupled", "native_decoupled": "decoupled",
+                      "native_exact": "decoupled_exact", "native_adaptive_exact": "decoupled_exact"}[mode]
+            gate = TorchTemporalGate(size, patch, refresh_policy=policy, device=device)
+            self.encoder = TorchNativePatchEncoder.from_conv2d(projection, gate)
+            self.attention = (AdaptiveTemporalAttention(mha, policy=AdaptiveAttentionPolicy(
+                allow_approximate=True)) if mode == "native_adaptive_exact" else TemporalAttention(mha))
+        elif mode != "dense":
             policy = "decoupled_exact" if mode == "adaptive_exact" else mode
             self.binary = mode.startswith("binary_")
             gate = (BinaryReferenceGate(size, patch, exact=mode == "binary_exact")
@@ -98,6 +109,14 @@ class Pipeline:
             f = self.projection(x).flatten(2).transpose(1, 2).squeeze(0)
             y = self.mha(f[None], f[None], f[None], need_weights=False)[0][0]
             return f, y, self.n, self.n, self.n, "dense", None
+        if self.native:
+            # One raw-frame transfer. The gate, metadata and feature cache
+            # remain device-resident; no TensorAdapter NumPy conversion.
+            tensor = self.encoder.encode(torch.from_numpy(frame).to(self.device), dt)
+            out = self.attention(tensor)
+            return (tensor.features, out.features, self.encoder.last_computed_tokens,
+                    out.query_rows, out.kv_rows, getattr(out, "policy", "conservative"),
+                    tensor.active_mask.reshape(tensor.grid_shape))
         encoded = self.encoder.encode(frame, dt)
         if self.binary:
             # Matched binary baseline has no four-state metadata conversion.
@@ -119,6 +138,10 @@ class Pipeline:
                   ("_previous", "_reference", "_target", "_remaining", "_age", "_zeros", "_states")]
         tensors = [self.encoder._cache, self.attention._keys,
                    self.attention._values, self.attention._output]
+        if self.native:
+            tensors.extend(a for a in arrays if isinstance(a, torch.Tensor))
+            # Initial previous and reference may alias; count unique storage.
+            tensors = list({t.data_ptr(): t for t in tensors if t is not None}.values())
         if self.binary:
             tensors.extend([self.zeros, self.codes])
         return (sum(a.nbytes for a in arrays if isinstance(a, np.ndarray))
@@ -140,7 +163,7 @@ def main():
     parser.add_argument("--dim", type=int, default=128)
     parser.add_argument("--heads", type=int, default=4)
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--modes", nargs="+", choices=MODES, default=list(MODES))
+    parser.add_argument("--modes", nargs="+", choices=MODES, default=list(BASE_MODES))
     parser.add_argument("--output", type=Path, default=Path("video_pipeline_benchmark.json"))
     args = parser.parse_args()
     if (min(args.frames, args.stride, args.size, args.patch, args.dim, args.heads, args.threads) < 1
@@ -225,9 +248,18 @@ def main():
                         dispatch=dispatch, feature_rmse=df.square().mean().sqrt().item(),
                         attention_rmse=dy.square().mean().sqrt().item())
                 for binary, decoupled in (("binary_threshold", "decoupled"),
-                                           ("binary_exact", "decoupled_exact")):
+                                           ("binary_exact", "decoupled_exact"),
+                                           ("coupled", "native_coupled"),
+                                           ("decoupled", "native_decoupled"),
+                                           ("decoupled_exact", "native_exact"),
+                                           ("decoupled_exact", "native_adaptive_exact")):
                     if binary in outputs and decoupled in outputs:
-                        np.testing.assert_array_equal(outputs[binary][-1], outputs[decoupled][-1])
+                        a, b = outputs[binary][-1], outputs[decoupled][-1]
+                        if isinstance(a, torch.Tensor):
+                            a = a.cpu().numpy()
+                        if isinstance(b, torch.Tensor):
+                            b = b.cpu().numpy()
+                        np.testing.assert_array_equal(a, b)
                 processed += 1
                 if processed % 10 == 0 or processed == args.frames:
                     print(f"Processed {processed}/{args.frames} frames across {len(args.modes)} modes", flush=True)
