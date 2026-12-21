@@ -19,7 +19,7 @@ import torch
 from stateof4 import (
     __version__, TemporalGate, GateResult, TorchPatchEncoder, TensorAdapter,
     TemporalTensor, TemporalAttention, AdaptiveTemporalAttention, AdaptiveAttentionPolicy,
-    TorchTemporalGate, TorchNativePatchEncoder, TimedAdaptiveTemporalAttention,
+    TorchTemporalGate, TorchNativePatchEncoder, TimedAdaptiveTemporalAttention, ContextualTemporalAttention,
 )
 
 from stateof4.torch_native import TorchBinaryReferenceGate
@@ -29,7 +29,8 @@ BASE_MODES = ("dense", "binary_threshold", "coupled", "decoupled",
 MODES = BASE_MODES + ("native_coupled", "native_decoupled", "native_exact", "native_adaptive_exact",
                       "native_binary_threshold", "native_binary_exact",
                       "native_adaptive_decoupled", "native_hysteresis_decoupled", "native_timed_decoupled",
-                      "native_hysteresis_exact", "native_timed_exact")
+                      "native_hysteresis_exact", "native_timed_exact", "native_selective_exact",
+                      "native_selective_decoupled", "native_context_exact", "native_context_decoupled", "native_context_gate")
 
 
 class BinaryReferenceGate(TemporalGate):
@@ -82,7 +83,7 @@ def choose_video():
 
 
 class Pipeline:
-    def __init__(self, mode, projection, mha, size, patch, device, dwell_ms=100.):
+    def __init__(self, mode, projection, mha, size, patch, device, dwell_ms=100., context_tolerance=.001):
         self.mode, self.projection, self.mha, self.device = mode, projection, mha, device
         self.n = (size // patch) ** 2
         self.encoder = self.attention = None
@@ -94,11 +95,18 @@ class Pipeline:
                       "native_binary_threshold": "decoupled", "native_binary_exact": "decoupled_exact",
                       "native_adaptive_decoupled": "decoupled", "native_hysteresis_decoupled": "decoupled",
                       "native_timed_decoupled": "decoupled", "native_hysteresis_exact": "decoupled_exact",
-                      "native_timed_exact": "decoupled_exact"}[mode]
+                      "native_timed_exact": "decoupled_exact", "native_selective_exact": "decoupled_exact",
+                      "native_selective_decoupled": "decoupled", "native_context_exact": "decoupled_exact",
+                      "native_context_decoupled": "decoupled", "native_context_gate": "decoupled"}[mode]
             gate_type = TorchBinaryReferenceGate if mode.startswith("native_binary_") else TorchTemporalGate
             gate = gate_type(size, patch, refresh_policy=policy, device=device)
             self.encoder = TorchNativePatchEncoder.from_conv2d(projection, gate)
-            if mode.startswith(("native_timed_", "native_hysteresis_")):
+            if mode.startswith("native_context_"):
+                self.attention = ContextualTemporalAttention(mha,
+                    output_tolerance=context_tolerance if mode == "native_context_gate" else 0.)
+            elif mode.startswith("native_selective_"):
+                self.attention = TemporalAttention(mha, selective_queries=True)
+            elif mode.startswith(("native_timed_", "native_hysteresis_")):
                 dwell = 0. if mode.startswith("native_hysteresis_") else dwell_ms
                 self.attention = TimedAdaptiveTemporalAttention(mha, policy=AdaptiveAttentionPolicy(
                     allow_approximate=True), enter_ms=dwell, exit_ms=dwell)
@@ -125,13 +133,17 @@ class Pipeline:
             x = x.permute(2, 0, 1).unsqueeze(0) / 255.
             f = self.projection(x).flatten(2).transpose(1, 2).squeeze(0)
             y = self.mha(f[None], f[None], f[None], need_weights=False)[0][0]
+            self.last_pairs, self.last_output_rows, self.last_repaired = self.n ** 2, self.n, 0
             return f, y, self.n, self.n, self.n, "dense", None
         if self.native:
             # One raw-frame transfer. The gate, metadata and feature cache
             # remain device-resident; no TensorAdapter NumPy conversion.
             tensor = self.encoder.encode(torch.from_numpy(frame).to(self.device), dt)
-            out = (self.attention(tensor, dt) if isinstance(self.attention, TimedAdaptiveTemporalAttention)
+            out = (self.attention(tensor, dt) if isinstance(self.attention, (TimedAdaptiveTemporalAttention, ContextualTemporalAttention))
                    else self.attention(tensor))
+            self.last_pairs = out.attention_pairs
+            self.last_output_rows = self.n - out.reused_output_rows
+            self.last_repaired = getattr(out, "repaired_rows", 0)
             return (tensor.features, out.features, self.encoder.last_computed_tokens,
                     out.query_rows, out.kv_rows, getattr(out, "policy", "conservative"),
                     tensor.active_mask.reshape(tensor.grid_shape))
@@ -144,6 +156,9 @@ class Pipeline:
         else:
             tensor = TensorAdapter.prepare(encoded)
         out = self.attention(tensor)
+        self.last_pairs = out.attention_pairs
+        self.last_output_rows = self.n - out.reused_output_rows
+        self.last_repaired = 0
         return (encoded.features, out.features, encoded.computed_tokens,
                 out.query_rows, out.kv_rows, getattr(out, "policy", "conservative"),
                 encoded.gate.active_mask)
@@ -157,6 +172,9 @@ class Pipeline:
                    "_binary_codes", "_binary_remaining")]
         tensors = [self.encoder._cache, self.attention._keys,
                    self.attention._values, self.attention._output]
+        tensors.extend(getattr(self.attention, name, None) for name in
+            ("_queries", "_shift", "_mass", "_numerator", "_context", "_published_context",
+             "_context_target", "_context_remaining"))
         if self.native:
             tensors.extend(a for a in arrays if isinstance(a, torch.Tensor))
             # Initial previous and reference may alias; count unique storage.
@@ -183,12 +201,15 @@ def main():
     parser.add_argument("--heads", type=int, default=4)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--dwell-ms", type=float, default=100., help="High/low mode persistence for timed policies")
+    parser.add_argument("--context-tolerance", type=float, default=.001, help="Pre-projection context difference threshold for native_context_gate")
     parser.add_argument("--modes", nargs="+", choices=MODES, default=list(BASE_MODES))
     parser.add_argument("--output", type=Path, default=Path("video_pipeline_benchmark.json"))
     args = parser.parse_args()
     if (min(args.frames, args.stride, args.size, args.patch, args.dim, args.heads, args.threads) < 1
             or args.size % args.patch or args.dim % args.heads):
         parser.error("positive dimensions/counts required; size divisible by patch and dim by heads")
+    if not math.isfinite(args.context_tolerance) or args.context_tolerance < 0:
+        parser.error("context-tolerance must be finite and nonnegative")
     if not math.isfinite(args.dwell_ms) or args.dwell_ms < 0:
         parser.error("dwell-ms must be finite and nonnegative")
     if args.modes.count("dense") != 1 or len(set(args.modes)) != len(args.modes):
@@ -239,9 +260,9 @@ def main():
                 if pipelines is None:
                     # Warm every path on this frame, then discard every cache.
                     for mode in args.modes:
-                        Pipeline(mode, projection, mha, args.size, args.patch, device, args.dwell_ms).run(frame, 0.)
+                        Pipeline(mode, projection, mha, args.size, args.patch, device, args.dwell_ms, args.context_tolerance).run(frame, 0.)
                     sync(device)
-                    pipelines = {m: Pipeline(m, projection, mha, args.size, args.patch, device, args.dwell_ms)
+                    pipelines = {m: Pipeline(m, projection, mha, args.size, args.patch, device, args.dwell_ms, args.context_tolerance)
                                  for m in args.modes}
                 dt = 0. if processed == 0 else 1000. * args.stride / fps
                 order = args.modes[processed % len(args.modes):] + args.modes[:processed % len(args.modes)]
@@ -267,7 +288,9 @@ def main():
                     s["elements"] += dense_y.numel()
                     s["max_cache_bytes"] = max(s["max_cache_bytes"], pipelines[mode].cache_bytes())
                     s["frames"][-1].update(patch_rows=int(patch_rows), query_rows=int(q), kv_rows=int(kv),
-                        dispatch=dispatch, feature_rmse=df.square().mean().sqrt().item(),
+                        dispatch=dispatch, score_pairs=pipelines[mode].last_pairs,
+                        output_rows=pipelines[mode].last_output_rows, repaired_rows=pipelines[mode].last_repaired,
+                        feature_rmse=df.square().mean().sqrt().item(),
                         attention_rmse=dy.square().mean().sqrt().item())
                     controller = getattr(pipelines[mode].attention, "controller", None)
                     if controller is not None:
@@ -286,7 +309,12 @@ def main():
                                            ("native_decoupled", "native_hysteresis_decoupled"),
                                            ("native_decoupled", "native_timed_decoupled"),
                                            ("native_exact", "native_hysteresis_exact"),
-                                           ("native_exact", "native_timed_exact")):
+                                           ("native_exact", "native_timed_exact"),
+                                           ("native_exact", "native_selective_exact"),
+                                           ("native_exact", "native_context_exact"),
+                                           ("native_decoupled", "native_selective_decoupled"),
+                                           ("native_decoupled", "native_context_decoupled"),
+                                           ("native_decoupled", "native_context_gate")):
                     if binary in outputs and decoupled in outputs:
                         a, b = outputs[binary][-1], outputs[decoupled][-1]
                         if isinstance(a, torch.Tensor):
@@ -301,6 +329,16 @@ def main():
                                                        rtol=1e-5, atol=1e-6)
                             torch.testing.assert_close(outputs[binary][1], outputs[decoupled][1],
                                                        rtol=1e-5, atol=1e-6)
+                for context_mode, reference_mode in (
+                    ("native_context_exact", "native_exact"),
+                    ("native_context_decoupled", "native_decoupled"),
+                    ("native_context_gate", "native_decoupled"),
+                ):
+                    if context_mode in outputs and reference_mode in outputs:
+                        delta = outputs[context_mode][1] - outputs[reference_mode][1]
+                        info = stats[context_mode]
+                        info["matched_context_sq"] = info.get("matched_context_sq", 0.) + delta.square().sum().item()
+                        info["frames"][-1]["matched_context_rmse"] = delta.square().mean().sqrt().item()
                 processed += 1
                 if processed % 10 == 0 or processed == args.frames:
                     print(f"Processed {processed}/{args.frames} frames across {len(args.modes)} modes", flush=True)
@@ -309,7 +347,7 @@ def main():
     if not processed:
         raise SystemExit("No frames decoded.")
     baseline = statistics.mean(f["pipeline_ms"] for f in stats["dense"]["frames"])
-    print("\nMode                 mean ms    speedup    patch reuse   pair saving   output RMSE   switches  dense switches")
+    print("\nMode                 mean ms    speedup    patch reuse   pair saving   output RMSE  proj saved   switches  dense switches")
     total = n * processed
     for mode, s in stats.items():
         records = s["frames"]
@@ -322,19 +360,26 @@ def main():
         s["p95_ms"] = p95(timings)
         s["speedup_vs_dense"] = baseline / max(s["mean_ms"], 1e-12)
         s["patch_reuse_fraction"] = 1 - sum(f["patch_rows"] for f in records) / total
-        s["attention_pair_reduction_fraction"] = 1 - sum(f["query_rows"] for f in records) / total
+        s["attention_pair_reduction_fraction"] = 1 - sum(f["score_pairs"] for f in records) / (total * n)
+        s["output_row_reduction_fraction"] = 1 - sum(f["output_rows"] for f in records) / total
+        s["context_repaired_rows"] = sum(f["repaired_rows"] for f in records)
         s["kv_row_reduction_fraction"] = 1 - sum(f["kv_rows"] for f in records) / total
         s["feature_rmse"] = math.sqrt(s.pop("feature_sq") / s["elements"])
         s["output_rmse"] = math.sqrt(s.pop("output_sq") / s["elements"])
+        if "matched_context_sq" in s:
+            s["matched_conservative_rmse"] = math.sqrt(s.pop("matched_context_sq") / s["elements"])
         print(f'{mode:20s} {s["mean_ms"]:9.3f} {s["speedup_vs_dense"]:8.2f}x '
-              f'{s["patch_reuse_fraction"]:10.2%} {s["attention_pair_reduction_fraction"]:12.2%} {s["output_rmse"]:12.6g} {s["policy_switches"]:8d} {s["dense_boundary_switches"]:14d}')
+              f'{s["patch_reuse_fraction"]:10.2%} {s["attention_pair_reduction_fraction"]:12.2%} {s["output_rmse"]:12.6g} {s["output_row_reduction_fraction"]:10.2%} {s["policy_switches"]:8d} {s["dense_boundary_switches"]:14d}')
+    for mode, s in stats.items():
+        if "matched_conservative_rmse" in s:
+            print(f"{mode}: RMSE vs matched conservative attention = {s['matched_conservative_rmse']:.8g}")
     report = {
         "stateof4_version": __version__, "torch_version": torch.__version__,
         "device": str(device), "hardware": torch.cuda.get_device_name(device) if device.type == "cuda" else platform.processor(),
         "platform": platform.platform(), "threads": args.threads, "video": Path(video).name,
         "nominal_fps": fps, "stride": args.stride, "processed_frames": processed,
         "size": args.size, "patch": args.patch, "tokens": n, "feature_dim": args.dim, "heads": args.heads,
-        "controller_dwell_ms": args.dwell_ms,
+        "controller_dwell_ms": args.dwell_ms, "context_tolerance": args.context_tolerance,
         "mean_selected_decode_resize_ms": t_decode / processed,
         "scope": "real video, untrained fixed random-weight patch projection plus one self-attention layer",
         "timing_scope": "patch-to-attention pipeline, including gate, transfers, metadata, copies; excludes decode/resize, warmup and error checks",

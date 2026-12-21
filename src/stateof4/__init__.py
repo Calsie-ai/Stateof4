@@ -9,6 +9,7 @@ from .temporal_attention import TemporalAttention, AttentionFrame
 from .adaptive_attention import AdaptiveTemporalAttention, AdaptiveAttentionPolicy, AdaptiveAttentionFrame
 from .torch_native import TorchTemporalGate, TorchGateResult, TorchNativePatchEncoder
 from .timed_attention import TemporalModeController, TimedAdaptiveTemporalAttention, TimedAttentionFrame, ModeDecision
+from .contextual_attention import ContextualTemporalAttention, ContextualAttentionFrame
 
 __version__ = "0.5.0.dev0"
-__all__ = ["State", "TemporalState", "AND", "OR", "NOT", "XOR", "TemporalGate", "GateResult", "TorchPatchEncoder", "EncodedFrame", "InformationExtractor", "TemporalEvent", "FrameObservation", "LLMAdapter", "LLMContext", "TensorAdapter", "TemporalTensor", "TemporalAttention", "AttentionFrame", "AdaptiveTemporalAttention", "AdaptiveAttentionPolicy", "AdaptiveAttentionFrame", "TorchTemporalGate", "TorchGateResult", "TorchNativePatchEncoder", "TemporalModeController", "TimedAdaptiveTemporalAttention", "TimedAttentionFrame", "ModeDecision"]
+__all__ = ["State", "TemporalState", "AND", "OR", "NOT", "XOR", "TemporalGate", "GateResult", "TorchPatchEncoder", "EncodedFrame", "InformationExtractor", "TemporalEvent", "FrameObservation", "LLMAdapter", "LLMContext", "TensorAdapter", "TemporalTensor", "TemporalAttention", "AttentionFrame", "AdaptiveTemporalAttention", "AdaptiveAttentionPolicy", "AdaptiveAttentionFrame", "TorchTemporalGate", "TorchGateResult", "TorchNativePatchEncoder", "TemporalModeController", "TimedAdaptiveTemporalAttention", "TimedAttentionFrame", "ModeDecision", "ContextualTemporalAttention", "ContextualAttentionFrame"]
