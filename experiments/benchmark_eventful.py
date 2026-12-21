@@ -14,9 +14,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from stateof4 import FourStateTokenPolicy, __version__
+from stateof4 import FourStateTokenPolicy, SharedFourStateTokenPolicy, __version__
 
-MODES = ("dense", "binary_low", "binary", "binary_high", "four_equal", "four_adaptive")
+MODES = ("dense", "binary_low", "binary", "binary_high", "four_equal", "four_adaptive",
+         "shared_equal", "shared_adaptive")
 GATE_NAMES = ("qkv_gate", "projection_gate", "mlp_gate")
 UPSTREAM_SHA = "141981daeb332025f58e54bc527c694725ea1479"
 
@@ -43,14 +44,42 @@ def create_pipeline(mode, dense_blocks, options, threshold):
         def reset_self(self):
             self.controller.reset()
 
+    class SharedAdapter(ExtendedModule):
+        def __init__(self, controller):
+            super().__init__()
+            self.controller = controller
+            self.dt = 0.
+
+        def observe(self, module, args):
+            self.controller.observe(args[0], self.dt)
+
+        def forward(self, error, dim=-1):
+            if dim != -1:
+                raise ValueError("only rowwise feature gates are supported")
+            return self.controller.select(error)
+
+    shared = (SharedFourStateTokenPolicy(threshold,
+                multipliers=(1.,)*4 if mode == "shared_equal" else (1.5, 1., 1.25, .75))
+              if mode.startswith("shared_") else None)
     blocks, policies = [], []
+    shared_observer = None
     for dense in dense_blocks:
         block = (Block(**options) if mode == "dense" else EventfulBlock(**options))
         block.load_state_dict(dense.state_dict(), strict=True)
         if mode != "dense":
             for name in GATE_NAMES:
                 gate = getattr(block, name)
-                if mode.startswith("four_"):
+                if shared is not None:
+                    policy = SharedAdapter(shared)
+                    gate.policy = policy
+                    # Observe first block's normalized QKV input once per frame.
+                    # Every other gate reads the same states but uses local error.
+                    if shared_observer is None:
+                        assert name == "qkv_gate"
+                        gate.register_forward_pre_hook(policy.observe)
+                        shared_observer = policy
+                    policies.append(policy)
+                elif mode.startswith("four_"):
                     multipliers = (1.,)*4 if mode == "four_equal" else (1.5, 1., 1.25, .75)
                     policy = PolicyAdapter(multipliers)
                     gate.policy = policy
@@ -73,8 +102,11 @@ def create_pipeline(mode, dense_blocks, options, threshold):
 
     def run(x, dt):
         counts[:] = [0, 0, 0]
-        for p in policies:
-            p.dt = dt
+        if shared_observer is not None:
+            shared_observer.dt = dt
+        else:
+            for p in policies:
+                p.dt = dt
         # Upstream gates hold and mutate input reference tensors.
         out = model(x.clone())
         return out.clone(), tuple(counts)
@@ -82,6 +114,8 @@ def create_pipeline(mode, dense_blocks, options, threshold):
     def reset():
         for block in blocks:
             block.reset()
+        if shared is not None:
+            shared.reset()
 
     return run, reset
 
@@ -220,9 +254,10 @@ def main():
                     s["sq"] += d.square().sum().item()
                     s["elements"] += d.numel()
                     s["max_error"] = max(s["max_error"], d.abs().max().item())
-                if "four_equal" in outputs and "binary" in outputs:
-                    assert outputs["four_equal"][1] == outputs["binary"][1], "equal-policy row counts differ"
-                    torch.testing.assert_close(outputs["four_equal"][0], outputs["binary"][0], rtol=1e-5, atol=1e-6)
+                for control in ("four_equal", "shared_equal"):
+                    if control in outputs and "binary" in outputs:
+                        assert outputs[control][1] == outputs["binary"][1], f"{control} row counts differ"
+                        torch.testing.assert_close(outputs[control][0], outputs["binary"][0], rtol=1e-5, atol=1e-6)
                 processed += 1
                 if processed % 10 == 0 or processed == args.frames:
                     print(f"Processed {processed}/{args.frames} frames", flush=True)
@@ -247,7 +282,9 @@ def main():
         device=str(device), frames=processed, tokens=grid**2, layers=args.layers,
         dim=args.dim, heads=args.heads, threshold=args.threshold, random_weights=True,
         weight_initialization="explicit kaiming_uniform and fan-in uniform bias",
-        scope="transformer blocks only", results=report), indent=2))
+        scope="transformer blocks only",
+        controller_count={m: (1 if m.startswith("shared_") else 3 * args.layers if m.startswith("four_") else 0) for m in pipes},
+        results=report), indent=2))
     print(f"Saved: {args.output.resolve()}")
 
 

@@ -32,7 +32,7 @@ keeps quadratic attention buffers, so memory may limit large experiments.
 
 ## Experimental design
 
-All six modes share identical fixed random-weight patch embeddings and
+All modes share identical fixed random-weight patch embeddings and
 Transformer weights. The upstream CountedLinear layers start with zero
 weights for checkpoint loading; the benchmark explicitly initializes them
 once with Kaiming-uniform weights and fan-in-scaled biases before copying
@@ -64,3 +64,32 @@ dense block stack and cannot establish task accuracy. The experiment uses
 random weights and does not reproduce the paper's dataset results. Actual
 recognition testing requires trained weights and labeled data, deliberately
 excluded from this initial validation.
+
+## Shared temporal controller experiment
+
+Two new modes observe the normalized input to the first QKV gate once
+per frame and precompute per-token thresholds once. All subsequent gates
+read the same state/timer-derived thresholds, while keeping their own
+original reference error and selection indices. There is one controller
+instead of three per block, but no removal of local error checks. This
+assumes token positions and shapes remain aligned (no pooling, windowing
+or adaptive token sampling in this benchmark). Later-layer temporal
+dynamics may differ from input motion; this is a heuristic, not a claim
+of equivalent decisions to per-layer four-state gating.
+
+- `shared_equal`: uniform thresholds, isolates remaining shared-state cost;
+  must match binary outputs and scheduled row counts.
+- `shared_adaptive`: same state multipliers as `four_adaptive`, applied
+  using the shared input state; compare error and savings against both
+  binary threshold sweep and local four-state alternatives.
+
+Run the five-frame CPU smoke first as before (now eight modes).
+For the matched GPU experiment use identical video/dimensions as earlier:
+
+```cmd
+python experiments\benchmark_eventful.py --upstream ..\eventful-transformer --device cuda --frames 300 --output shared_eventful_benchmark.json
+```
+
+Controller counts are recorded in the report. This is a controlled
+architecture comparison, not a GPU operator profile; profiling selected
+modes separately is a future diagnostic step.

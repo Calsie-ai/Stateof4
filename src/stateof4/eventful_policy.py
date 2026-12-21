@@ -66,3 +66,30 @@ class FourStateTokenPolicy:
             norm = torch.linalg.vector_norm(error, dim=-1)
             thresholds = self._thresholds[self.state_codes.long()]
             return (norm > thresholds).nonzero()[:, -1].reshape(1, -1)
+
+
+class SharedFourStateTokenPolicy(FourStateTokenPolicy):
+    """One aligned stream of states, many independent reference-error gates.
+
+    Observe once per frame, e.g. at the first block's normalized input.
+    Gates may use different feature values but must retain the same token
+    ordering and feature layout. Each gate supplies its own reference
+    error; a shared state does not imply identical refresh decisions.
+    """
+
+    def reset(self):
+        super().reset()
+        self.row_thresholds = None
+
+    def observe(self, features, dt_ms):
+        super().observe(features, dt_ms)
+        with self._torch.no_grad():
+            self.row_thresholds = self._thresholds[self.state_codes.long()]
+
+    def select(self, error):
+        if (self.previous is None or error.shape != self.previous.shape
+                or error.device != self.previous.device or error.dtype != self.previous.dtype):
+            raise ValueError("shared gate requires aligned feature layout")
+        with self._torch.no_grad():
+            norm = self._torch.linalg.vector_norm(error, dim=-1)
+            return (norm > self.row_thresholds).nonzero()[:, -1].reshape(1, -1)
