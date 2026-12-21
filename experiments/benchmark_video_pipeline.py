@@ -1,0 +1,273 @@
+"""Opt-in real-video CPU/CUDA benchmark, using local random-weight layers.
+
+No pretrained weights, network calls, training, or paid APIs. Real pixels,
+but not a semantic video model. Resize/decode and error checks excluded from
+pipeline timing. Run from repo root with PYTHONPATH=src.
+"""
+import argparse
+import json
+import math
+import platform
+import statistics
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+
+from stateof4 import (
+    __version__, TemporalGate, GateResult, TorchPatchEncoder, TensorAdapter,
+    TemporalTensor, TemporalAttention, AdaptiveTemporalAttention, AdaptiveAttentionPolicy,
+)
+
+MODES = ("dense", "binary_threshold", "coupled", "decoupled",
+         "binary_exact", "decoupled_exact", "adaptive_exact")
+
+
+class BinaryReferenceGate(TemporalGate):
+    """Matched binary cache invalidation with no temporal state tracking."""
+    def __init__(self, resolution, patch_size, *, exact=False):
+        super().__init__(resolution, patch_size)
+        self.exact = exact
+
+    def update(self, frame, dt_ms, *, force_refresh=False):
+        shape = self.grid_shape
+        if self._reference is None:
+            self._reference = frame.copy()
+            self._age = np.zeros(shape, dtype=np.float64)
+            self._zeros = np.zeros(shape, dtype=np.float64)
+            self._states = np.full(shape, "0")
+            active = np.ones(shape, bool)
+        else:
+            self._age += dt_ms
+            if self.exact:
+                d = (frame != self._reference).any(axis=2)
+                h, w = shape
+                p = self.patch_size
+                drift = d.reshape(h, p, w, p).any(axis=(1, 3))
+            else:
+                drift = self._density(frame, self._reference, self.activation_threshold) >= self.min_activity_fraction
+            active = drift | (self._age >= self.max_reuse_ms)
+            if force_refresh:
+                active[:] = True
+            pixels = np.repeat(np.repeat(active, self.patch_size, axis=0), self.patch_size, axis=1)
+            self._reference[pixels] = frame[pixels]
+            self._age[active] = 0
+        return GateResult(active, self._states, self._zeros, self._age.copy())
+
+
+def sync(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def choose_video():
+    import tkinter as tk
+    from tkinter import filedialog
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        return filedialog.askopenfilename(title="Select local benchmark video",
+            filetypes=[("Video", "*.mp4 *.avi *.mkv *.mov *.webm"), ("All files", "*.*")])
+    finally:
+        root.destroy()
+
+
+class Pipeline:
+    def __init__(self, mode, projection, mha, size, patch, device):
+        self.mode, self.projection, self.mha, self.device = mode, projection, mha, device
+        self.n = (size // patch) ** 2
+        self.encoder = self.attention = None
+        if mode != "dense":
+            policy = "decoupled_exact" if mode == "adaptive_exact" else mode
+            self.binary = mode.startswith("binary_")
+            gate = (BinaryReferenceGate(size, patch, exact=mode == "binary_exact")
+                    if self.binary else TemporalGate(size, patch, refresh_policy=policy))
+            self.encoder = TorchPatchEncoder.from_conv2d(projection, gate)
+            if self.binary:
+                self.zeros = torch.zeros(self.n, device=device, dtype=torch.float64)
+                self.codes = torch.zeros(self.n, device=device, dtype=torch.uint8)
+            self.attention = (AdaptiveTemporalAttention(mha, policy=AdaptiveAttentionPolicy(
+                allow_approximate=True)) if mode == "adaptive_exact" else TemporalAttention(mha))
+
+    def run(self, frame, dt):
+        if self.mode == "dense":
+            x = torch.from_numpy(frame).to(self.device, dtype=torch.float32)
+            x = x.permute(2, 0, 1).unsqueeze(0) / 255.
+            f = self.projection(x).flatten(2).transpose(1, 2).squeeze(0)
+            y = self.mha(f[None], f[None], f[None], need_weights=False)[0][0]
+            return f, y, self.n, self.n, self.n, "dense", None
+        encoded = self.encoder.encode(frame, dt)
+        if self.binary:
+            # Matched binary baseline has no four-state metadata conversion.
+            mask = torch.from_numpy(encoded.gate.active_mask.ravel().copy()).to(self.device)
+            tensor = TemporalTensor(encoded.features, self.codes, self.zeros,
+                                    self.zeros, mask, encoded.gate.active_mask.shape)
+        else:
+            tensor = TensorAdapter.prepare(encoded)
+        out = self.attention(tensor)
+        return (encoded.features, out.features, encoded.computed_tokens,
+                out.query_rows, out.kv_rows, getattr(out, "policy", "conservative"),
+                encoded.gate.active_mask)
+
+    def cache_bytes(self):
+        if self.encoder is None:
+            return 0
+        gate = self.encoder.gate
+        arrays = [getattr(gate, k, None) for k in
+                  ("_previous", "_reference", "_target", "_remaining", "_age", "_zeros", "_states")]
+        tensors = [self.encoder._cache, self.attention._keys,
+                   self.attention._values, self.attention._output]
+        if self.binary:
+            tensors.extend([self.zeros, self.codes])
+        return (sum(a.nbytes for a in arrays if isinstance(a, np.ndarray))
+                + sum(t.numel() * t.element_size() for t in tensors if t is not None))
+
+
+def p95(values):
+    return sorted(values)[max(0, math.ceil(.95 * len(values)) - 1)]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--video", type=Path, help="If omitted, open local file picker.")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--frames", type=int, default=120)
+    parser.add_argument("--stride", type=int, default=1)
+    parser.add_argument("--size", type=int, default=518)
+    parser.add_argument("--patch", type=int, default=14)
+    parser.add_argument("--dim", type=int, default=128)
+    parser.add_argument("--heads", type=int, default=4)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--modes", nargs="+", choices=MODES, default=list(MODES))
+    parser.add_argument("--output", type=Path, default=Path("video_pipeline_benchmark.json"))
+    args = parser.parse_args()
+    if (min(args.frames, args.stride, args.size, args.patch, args.dim, args.heads, args.threads) < 1
+            or args.size % args.patch or args.dim % args.heads):
+        parser.error("positive dimensions/counts required; size divisible by patch and dim by heads")
+    if args.modes.count("dense") != 1 or len(set(args.modes)) != len(args.modes):
+        parser.error("include dense once and no duplicate modes")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA is not available in this PyTorch installation; choose --device cpu")
+    device = torch.device(args.device)
+    torch.set_num_threads(args.threads)
+    torch.manual_seed(2026)
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    video = args.video or choose_video()
+    if not video:
+        raise SystemExit("No video selected.")
+    cap = cv2.VideoCapture(str(video))
+    if not cap.isOpened():
+        raise SystemExit(f"Cannot open video: {video}")
+    fps = float(cap.get(cv2.CAP_PROP_FPS))
+    if not math.isfinite(fps) or fps <= 0:
+        cap.release()
+        raise SystemExit("Video frame rate unavailable; cannot assign nominal time intervals.")
+    n = (args.size // args.patch) ** 2
+    print(f"Stateof4 {__version__} | {device} | {n} patches | up to {args.frames} frames")
+    print("Random-weight local patch projection + one attention layer; no downloads.")
+    projection = torch.nn.Conv2d(3, args.dim, args.patch, stride=args.patch).to(device).eval()
+    mha = torch.nn.MultiheadAttention(args.dim, args.heads, batch_first=True).to(device).eval()
+    stats = {m: {"frames": [], "feature_sq": 0., "output_sq": 0.,
+                 "feature_max": 0., "output_max": 0., "elements": 0,
+                 "max_cache_bytes": 0} for m in args.modes}
+    pipelines = None
+    processed = 0
+    source_i = -1
+    t_decode = 0.
+    try:
+        with torch.no_grad():
+            while processed < args.frames:
+                decode_start = time.perf_counter_ns()
+                ok, bgr = cap.read()
+                if not ok:
+                    break
+                source_i += 1
+                if source_i % args.stride:
+                    continue
+                frame = cv2.cvtColor(cv2.resize(bgr, (args.size, args.size),
+                                              interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+                t_decode += (time.perf_counter_ns() - decode_start) / 1e6
+                if pipelines is None:
+                    # Warm every path on this frame, then discard every cache.
+                    for mode in args.modes:
+                        Pipeline(mode, projection, mha, args.size, args.patch, device).run(frame, 0.)
+                    sync(device)
+                    pipelines = {m: Pipeline(m, projection, mha, args.size, args.patch, device)
+                                 for m in args.modes}
+                dt = 0. if processed == 0 else 1000. * args.stride / fps
+                order = args.modes[processed % len(args.modes):] + args.modes[:processed % len(args.modes)]
+                outputs = {}
+                for mode in order:
+                    sync(device)
+                    start = time.perf_counter_ns()
+                    outputs[mode] = pipelines[mode].run(frame, dt)
+                    sync(device)
+                    elapsed = (time.perf_counter_ns() - start) / 1e6
+                    stats[mode]["frames"].append({"index": processed, "source_frame": source_i,
+                                                  "nominal_timestamp_ms": source_i * 1000. / fps,
+                                                  "pipeline_ms": elapsed})
+                dense_f, dense_y, *_ = outputs["dense"]
+                for mode, (features, output, patch_rows, q, kv, dispatch, _) in outputs.items():
+                    s = stats[mode]
+                    df = features - dense_f
+                    dy = output - dense_y
+                    s["feature_sq"] += df.square().sum().item()
+                    s["output_sq"] += dy.square().sum().item()
+                    s["feature_max"] = max(s["feature_max"], df.abs().max().item())
+                    s["output_max"] = max(s["output_max"], dy.abs().max().item())
+                    s["elements"] += dense_y.numel()
+                    s["max_cache_bytes"] = max(s["max_cache_bytes"], pipelines[mode].cache_bytes())
+                    s["frames"][-1].update(patch_rows=int(patch_rows), query_rows=int(q), kv_rows=int(kv),
+                        dispatch=dispatch, feature_rmse=df.square().mean().sqrt().item(),
+                        attention_rmse=dy.square().mean().sqrt().item())
+                for binary, decoupled in (("binary_threshold", "decoupled"),
+                                           ("binary_exact", "decoupled_exact")):
+                    if binary in outputs and decoupled in outputs:
+                        np.testing.assert_array_equal(outputs[binary][-1], outputs[decoupled][-1])
+                processed += 1
+                if processed % 10 == 0 or processed == args.frames:
+                    print(f"Processed {processed}/{args.frames} frames across {len(args.modes)} modes", flush=True)
+    finally:
+        cap.release()
+    if not processed:
+        raise SystemExit("No frames decoded.")
+    baseline = statistics.mean(f["pipeline_ms"] for f in stats["dense"]["frames"])
+    print("\nMode                 mean ms    speedup    patch reuse   pair saving   output RMSE")
+    total = n * processed
+    for mode, s in stats.items():
+        records = s["frames"]
+        timings = [f["pipeline_ms"] for f in records]
+        s["mean_ms"] = statistics.mean(timings)
+        s["median_ms"] = statistics.median(timings)
+        s["p95_ms"] = p95(timings)
+        s["speedup_vs_dense"] = baseline / max(s["mean_ms"], 1e-12)
+        s["patch_reuse_fraction"] = 1 - sum(f["patch_rows"] for f in records) / total
+        s["attention_pair_reduction_fraction"] = 1 - sum(f["query_rows"] for f in records) / total
+        s["kv_row_reduction_fraction"] = 1 - sum(f["kv_rows"] for f in records) / total
+        s["feature_rmse"] = math.sqrt(s.pop("feature_sq") / s["elements"])
+        s["output_rmse"] = math.sqrt(s.pop("output_sq") / s["elements"])
+        print(f'{mode:20s} {s["mean_ms"]:9.3f} {s["speedup_vs_dense"]:8.2f}x '
+              f'{s["patch_reuse_fraction"]:10.2%} {s["attention_pair_reduction_fraction"]:12.2%} {s["output_rmse"]:12.6g}')
+    report = {
+        "stateof4_version": __version__, "torch_version": torch.__version__,
+        "device": str(device), "hardware": torch.cuda.get_device_name(device) if device.type == "cuda" else platform.processor(),
+        "platform": platform.platform(), "threads": args.threads, "video": Path(video).name,
+        "nominal_fps": fps, "stride": args.stride, "processed_frames": processed,
+        "size": args.size, "patch": args.patch, "tokens": n, "feature_dim": args.dim, "heads": args.heads,
+        "mean_selected_decode_resize_ms": t_decode / processed,
+        "scope": "real video, untrained fixed random-weight patch projection plus one self-attention layer",
+        "timing_scope": "patch-to-attention pipeline, including gate, transfers, metadata, copies; excludes decode/resize, warmup and error checks",
+        "memory_scope": "max logical persistent cache payload per pipeline, not peak allocator or process RAM",
+        "timestamp_scope": "nominal constant frame rate, not per-frame presentation timestamps",
+        "results": stats,
+    }
+    args.output.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+    print(f"Saved: {args.output.resolve()}")
+
+
+if __name__ == "__main__":
+    main()

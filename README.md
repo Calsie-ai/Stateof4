@@ -185,6 +185,10 @@ stateof4-vision --source traffic.mp4 --benchmark --max-frames 60
 
 The commands require appropriate video data and may download model weights. No GPU benchmark runs during package installation. The historical Colab script is retained in `experiments/` for reference and must be run deliberately in a suitable environment.
 
+For an opt-in real-video benchmark using a small local random-weight
+patch-and-attention model, see [video pipeline benchmark](docs/benchmark_video_pipeline.md).
+This is explicitly separate from the pretrained DINOv2 experiment.
+
 ## Evidence and limitations
 
 See [reproduction notes](docs/reproduction.md). The software demonstrates a prototype, not peer-reviewed proof of speedup, memory or energy savings, physical four-state storage, or quantum behavior. Mask-inactive tokens are only candidates for reuse: dense fallback and cache initialization still run all tokens. Cached context can become stale, and parity with a dense model is not ground-truth accuracy.
