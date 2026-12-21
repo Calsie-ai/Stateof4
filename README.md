@@ -32,6 +32,7 @@ The core uses only Python's standard library. The optional generic gate uses Num
 | TorchPatchEncoder | Avoid redundant patch computation |
 | InformationExtractor | Extract and compress temporal events |
 | LLMAdapter | Deliver compact, optionally annotated information to AI models |
+| TensorAdapter (v0.5.0 dev) | Deliver aligned four-state metadata and features directly to tensor-based models |
 
 ## Definition
 
@@ -80,8 +81,8 @@ projection = torch.nn.Conv2d(3, 16, kernel_size=14, stride=14).eval()
 adapter = TorchPatchEncoder.from_conv2d(projection, TemporalGate())
 frame = np.zeros((518, 518, 3), dtype=np.uint8)
 first = adapter.encode(frame, dt_ms=0)
-second = adapter.encode(frame, dt_ms=33.33)
-print(second.computed_tokens, second.reused_tokens)
+encoded_second = adapter.encode(frame, dt_ms=33.33)
+print(encoded_second.computed_tokens, encoded_second.reused_tokens)
 ```
 
 The adapter skips actual patch-local encoder calls on inactive rows and reconstructs a full sequence from cached features. It does not skip arbitrary transformer attention or guarantee equivalent output. See [PyTorch integration](docs/torch_adapter.md) for preprocessing, model compatibility, validation and cache safety.
@@ -108,6 +109,23 @@ JSON and accepts optional external annotations and caller-supplied token
 counting; it does not call an LLM. See [information extraction](docs/information_extraction.md)
 for timing, stream, context-budget and reconstruction semantics.
 
+## Direct four-state tensor interface (v0.5.0 development)
+
+```python
+from stateof4 import TensorAdapter
+
+temporal = TensorAdapter.prepare(encoded_second)  # EncodedFrame from the PyTorch example
+features = temporal.features      # [N, D], original features
+combined = temporal.augmented()   # [N, D+7], for a custom model
+indices, updated = temporal.active_rows()
+```
+
+The interface retains the four state codes, countdown, cache age and refresh
+mask alongside the feature tensor on the same device. No JSON or text
+tokenization is needed. See [tensor integration](docs/tensor_adapter.md)
+for a runnable CPU example and compatibility limits. A pretrained model
+does not automatically accept the expanded input or skip attention.
+
 ## Vision application
 
 The existing DINOv2 engine combines camera translation estimation, RGB hysteresis, time-dependent pixel activity, spatial patch gating, attention-level KV reuse, and fallback to native dense inference.
@@ -130,4 +148,4 @@ Licensed under the [MIT License](LICENSE). Third-party dependencies and model we
 
 ## Release status
 
-Alpha v0.4.0 (release-ready source; PyPI publication is a separate step). See [validation notes](docs/validation_v0.4.0.md) for local unit tests and author-reported Windows smoke tests. Full-model, GPU, semantic-retention and performance validation remain separate milestones.
+Development v0.5.0.dev0; v0.4.0 remains the previous published alpha release. Development builds are not published by the release workflow. See [validation notes](docs/validation_v0.4.0.md) for local unit tests and author-reported Windows smoke tests. Full-model, GPU, semantic-retention and performance validation remain separate milestones.
