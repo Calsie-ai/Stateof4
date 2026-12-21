@@ -219,6 +219,13 @@ Test fewer Q/K/V projection calls and an opt-in graph-compiled native
 gate against matched binary controls. See [packed execution](docs/packed_execution.md)
 for local video benchmark commands, parity checks, and limitations.
 
+## Original Eventful Transformer comparison (experimental)
+
+FourStateTokenPolicy supports state-dependent feature-space selection inside
+the authors' original EventfulBlock, with matched uniform-threshold controls.
+See [Eventful Transformer benchmark](docs/eventful_benchmark.md) for setup,
+scope and local validation.
+
 ## Evidence and limitations
 
 See [reproduction notes](docs/reproduction.md). The software demonstrates a prototype, not peer-reviewed proof of speedup, memory or energy savings, physical four-state storage, or quantum behavior. Mask-inactive tokens are only candidates for reuse: dense fallback and cache initialization still run all tokens. Cached context can become stale, and parity with a dense model is not ground-truth accuracy.
