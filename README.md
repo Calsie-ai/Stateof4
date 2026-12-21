@@ -33,6 +33,7 @@ The core uses only Python's standard library. The optional generic gate uses Num
 | InformationExtractor | Extract and compress temporal events |
 | LLMAdapter | Deliver compact, optionally annotated information to AI models |
 | TensorAdapter (v0.5.0 dev) | Deliver aligned four-state metadata and features directly to tensor-based models |
+| TemporalAttention (v0.5.0 dev) | Reuse attention projections and optionally cached query outputs |
 
 ## Definition
 
@@ -125,6 +126,27 @@ mask alongside the feature tensor on the same device. No JSON or text
 tokenization is needed. See [tensor integration](docs/tensor_adapter.md)
 for a runnable CPU example and compatibility limits. A pretrained model
 does not automatically accept the expanded input or skip attention.
+
+## Four-state temporal attention (v0.5.0 development)
+
+```python
+import torch
+from stateof4 import TemporalAttention
+
+# temporal is the TemporalTensor from the preceding example
+d = temporal.features.shape[1]
+mha = torch.nn.MultiheadAttention(d, 2, batch_first=True).eval()
+attention = TemporalAttention(mha, selective_queries=True)
+result = attention(temporal)
+print(result.query_rows, result.kv_rows, result.attention_pairs)
+```
+
+The wrapper caches K/V projections while retained query rows attend to all
+keys and values. Its default policy refreshes all queries on input change;
+selective queries are opt-in and approximate. Full refreshes are periodic.
+See [temporal attention](docs/temporal_attention.md) for the CPU example,
+correctness conditions, limitations and operation-count interpretation.
+This does not automatically accelerate an arbitrary pretrained transformer.
 
 ## Vision application
 
