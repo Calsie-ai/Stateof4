@@ -33,7 +33,12 @@ keeps quadratic attention buffers, so memory may limit large experiments.
 ## Experimental design
 
 All six modes share identical fixed random-weight patch embeddings and
-Transformer weights. Original Block (dense), original EventfulBlock with
+Transformer weights. The upstream CountedLinear layers start with zero
+weights for checkpoint loading; the benchmark explicitly initializes them
+once with Kaiming-uniform weights and fan-in-scaled biases before copying
+to each mode. A dense non-identity sanity check rejects a degenerate stack.
+Results from the earlier zero-initialized benchmark are invalid for
+computational/accuracy conclusions. Original Block (dense), original EventfulBlock with
 TokenNormThreshold at three uniform thresholds (0.75x, 1x and 1.5x), and two
 Stateof4 variants run on identical inputs. The four-state variant replaces
 only the three rowwise selection policies in each original EventfulBlock.

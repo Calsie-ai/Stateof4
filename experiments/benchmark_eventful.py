@@ -111,6 +111,7 @@ def main():
         p.error("--upstream must point to the original repository checkout")
     sys.path.insert(0, str(args.upstream.resolve()))
     from eventful_transformer.blocks import Block
+    from eventful_transformer.counting import CountedLinear
     import subprocess
     rev = subprocess.run(["git", "-C", str(args.upstream), "rev-parse", "HEAD"],
                          capture_output=True, text=True).stdout.strip()
@@ -136,6 +137,17 @@ def main():
     # Identical fixed spatial embedding in all modes.
     positions = torch.randn(1, grid**2, args.dim, device=device) * .02
     dense_blocks = [Block(**options).to(device).eval() for _ in range(args.layers)]
+    # Upstream CountedLinear allocates zero weights for checkpoint loading.
+    # Initialize exactly once before copying to every comparison pipeline.
+    with torch.no_grad():
+        for block in dense_blocks:
+            for layer in block.modules():
+                if isinstance(layer, CountedLinear):
+                    torch.nn.init.kaiming_uniform_(layer.weight, a=math.sqrt(5))
+                    bound = 1. / math.sqrt(layer.in_features)
+                    torch.nn.init.uniform_(layer.bias, -bound, bound)
+                    if not torch.count_nonzero(layer.weight).item():
+                        raise RuntimeError("invalid zero-initialized Transformer projection")
     pipes = {m: create_pipeline(m, dense_blocks, options, args.threshold) for m in args.modes}
 
     cap = None
@@ -192,6 +204,12 @@ def main():
                     s["rows"] = [a+b for a,b in zip(s["rows"], rows)]
                     outputs[mode] = (y, rows)
                 dense_y = outputs["dense"][0]
+                if i == 0:
+                    # Reject a degenerate identity stack (e.g., zero weights).
+                    dense_change = (dense_y - x).abs().max().item()
+                    print(f"Dense non-identity check: max |output-input| = {dense_change:.6g}")
+                    if not math.isfinite(dense_change) or dense_change <= 1e-6:
+                        raise RuntimeError("degenerate Transformer stack; benchmark invalid")
                 for mode, (y, rows) in outputs.items():
                     if not torch.isfinite(y).all():
                         raise RuntimeError(f"nonfinite output in {mode} frame {i}")
@@ -228,6 +246,7 @@ def main():
     args.output.write_text(json.dumps(dict(upstream=rev, torch=torch.__version__,
         device=str(device), frames=processed, tokens=grid**2, layers=args.layers,
         dim=args.dim, heads=args.heads, threshold=args.threshold, random_weights=True,
+        weight_initialization="explicit kaiming_uniform and fan-in uniform bias",
         scope="transformer blocks only", results=report), indent=2))
     print(f"Saved: {args.output.resolve()}")
 
