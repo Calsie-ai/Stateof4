@@ -101,8 +101,9 @@ def main():
     device = torch.device(args.device)
     dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
              ) if device.type == "cuda" else torch.float32
+    # Match the Transformers-only download: ONNX exports are not required.
     snapshot = Path(snapshot_download(args.model, revision=args.revision,
-                                      local_files_only=True))
+                                      local_files_only=True, ignore_patterns=["onnx/*"]))
     run = base / args.run_name
     fingerprint = hashlib.sha256()
     fingerprint.update((base / "uploads_local.json").read_bytes())
