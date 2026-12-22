@@ -6,10 +6,23 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 from prepare import MODES, write_json
-from run_hf import decode_video_cv2, load_plan, save_predictions, trial_messages, validate_context
+from run_hf import decode_video_cv2, load_plan, save_predictions, trial_messages, validate_context, option_labels, option_token_ids
 
 
 class TestHFPlan(unittest.TestCase):
+    def test_answer_labels_and_consistent_single_tokens(self):
+        prompt = "Question?\nA. left\nB. right\nC. still\n\nAttached visual frames, in chronological order:\nD. ignored"
+        labels = option_labels(prompt)
+        self.assertEqual(labels, ["A", "B", "C"])
+        with self.assertRaises(ValueError):
+            option_labels("Question without options")
+        fake = SimpleNamespace(
+            encode=lambda text, add_special_tokens: [ord(text.strip())],
+            decode=lambda ids: chr(ids[0]))
+        prefix, ids = option_token_ids(fake, labels)
+        self.assertEqual(prefix, " ")
+        self.assertEqual(ids, {"A": 65, "B": 66, "C": 67})
+
     def test_context_guard_includes_generation_budget(self):
         validate_context(8176, 16, 8192)
         with self.assertRaisesRegex(ValueError, 'exceed context'):

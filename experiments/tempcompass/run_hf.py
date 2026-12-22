@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import time
 
@@ -99,6 +100,29 @@ def save_predictions(path, entries, completed):
     os.replace(tmp, path)
 
 
+def option_labels(prompt):
+    """Extract the official option letters, excluding metadata and frame lists."""
+    question = prompt.split("\n\nAttached visual frames, in chronological order:", 1)[0]
+    labels = re.findall(r"(?m)^[ \t]*([A-Z])[.)][ \t]+\S", question)
+    if len(labels) < 2 or len(set(labels)) != len(labels):
+        raise ValueError("Cannot identify unique multiple-choice answer options")
+    return labels
+
+
+def option_token_ids(tokenizer, labels):
+    """Use one consistent single-token spelling across all choices."""
+    for prefix in (" ", ""):
+        encoded = [tokenizer.encode(prefix + label, add_special_tokens=False)
+                   for label in labels]
+        if all(len(ids) == 1 for ids in encoded):
+            ids = [row[0] for row in encoded]
+            if len(set(ids)) == len(labels) and all(
+                    tokenizer.decode([token]).strip() == label
+                    for label, token in zip(labels, ids)):
+                return prefix, dict(zip(labels, ids))
+    raise ValueError("No consistent single-token option spelling for this tokenizer")
+
+
 def validate_context(input_tokens, max_new_tokens, limit):
     """Never truncate questions or temporal evidence silently."""
     if input_tokens + max_new_tokens > limit:
@@ -120,6 +144,8 @@ def main():
     p.add_argument("--max-trials", type=int, default=5, help="maximum NEW trials this invocation")
     p.add_argument("--video-frames", type=int, default=8, help="cap video baseline sampling")
     p.add_argument("--max-new-tokens", type=int, default=16)
+    p.add_argument("--answer-mode", choices=("free", "choice"), default="free",
+                   help="choice ranks valid option letters using raw next-token logits")
     p.add_argument("--dry-run", action="store_true", help="validate local inputs; no model imports")
     args = p.parse_args()
     if (not args.run_name.isidentifier() or args.max_trials < 1 or
@@ -150,6 +176,7 @@ def main():
     snapshot = Path(snapshot_download(args.model, revision=args.revision,
                                       local_files_only=True, ignore_patterns=["onnx/*"]))
     run = base / args.run_name
+    generation_budget = 1 if args.answer_mode == "choice" else args.max_new_tokens
     fingerprint = hashlib.sha256()
     fingerprint.update((base / "uploads_local.json").read_bytes())
     for e in entries:
@@ -161,8 +188,10 @@ def main():
                   dtype=str(dtype), video_frames_cap=args.video_frames,
                   video_sampling_fps=4, video_decoder="opencv",
                   image_splitting=False, context_guard=True,
-                  max_new_tokens=args.max_new_tokens,
+                  max_new_tokens=generation_budget,
                   do_sample=False, plan_sha256=fingerprint.hexdigest())
+    if args.answer_mode == "choice":
+        config.update(answer_mode="choice", choice_scoring="raw_next_token_logits_v1")
     if (run / "config.json").exists():
         if read_json(run / "config.json") != config:
             raise SystemExit("Run configuration changed; use a new --run-name")
@@ -219,25 +248,46 @@ def main():
             messages, add_generation_prompt=True, tokenize=True,
             return_dict=True, return_tensors="pt", processor_kwargs=opts)
         n = int(inputs["input_ids"].shape[-1])
-        validate_context(n, args.max_new_tokens, context_limit)
+        validate_context(n, generation_budget, context_limit)
         print(f"Prepared {e['case_id']} {e['mode']}: {n} input tokens", flush=True)
         # Keep token IDs/masks integral; cast floating visual inputs only.
         inputs = {k: v.to(device=device, dtype=dtype) if v.is_floating_point()
                   else v.to(device) for k, v in inputs.items() if torch.is_tensor(v)}
         sync()
         processed = time.perf_counter()
-        with torch.inference_mode():
-            ids = model.generate(**inputs, do_sample=False, max_new_tokens=args.max_new_tokens)
+        choice_metrics = {}
+        if args.answer_mode == "choice":
+            labels = option_labels(messages[0]["content"][-1]["text"])
+            prefix, choice_ids = option_token_ids(processor.tokenizer, labels)
+            with torch.inference_mode():
+                result = model.generate(**inputs, do_sample=False, max_new_tokens=1,
+                                        return_dict_in_generate=True, output_logits=True)
+            ids = result.sequences
+            logits = result.logits[0][0].float()
+            selected = logits[list(choice_ids.values())]
+            if not bool(torch.isfinite(selected).all()):
+                raise ValueError("Nonfinite option logits")
+            probs = torch.softmax(selected, dim=0).cpu().tolist()
+            answer = labels[int(selected.argmax().item())]
+            choice_metrics = dict(choice_token_ids=choice_ids, choice_prefix=prefix,
+                                  relative_option_probabilities=dict(zip(labels, probs)),
+                                  unrestricted_next_token=processor.batch_decode(
+                                      ids[:, n:], skip_special_tokens=True)[0])
+            del result, logits, selected
+        else:
+            with torch.inference_mode():
+                ids = model.generate(**inputs, do_sample=False, max_new_tokens=generation_budget)
+            raw = processor.batch_decode(ids[:, n:], skip_special_tokens=True)[0].strip()
+            # Preserve invalid responses as incorrect, not missing. Never access answer key.
+            answer = raw or "[empty model output]"
         sync()
         generated = time.perf_counter()
-        raw = processor.batch_decode(ids[:, n:], skip_special_tokens=True)[0].strip()
-        # Preserve invalid responses as incorrect, not missing. Never access answer key.
-        answer = raw or "[empty model output]"
         row = dict(case_id=e["case_id"], mode=e["mode"], answer=answer,
                    latency_ms=round((generated-start)*1000, 3), input_tokens=n,
                    preprocess_ms=round((processed-start)*1000, 3),
                    generate_ms=round((generated-processed)*1000, 3),
-                   generated_tokens=int(ids.shape[-1]-n), video_metadata=video_meta)
+                   generated_tokens=int(ids.shape[-1]-n), video_metadata=video_meta,
+                   **choice_metrics)
         with journal.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False)+"\n")
         completed[(e["case_id"], e["mode"])] = {k: row[k] for k in FIELDS[2:]}

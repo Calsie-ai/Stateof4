@@ -140,3 +140,19 @@ configuration changes in the same run, and defaults to five new trials
 per invocation. Use `--max-trials 125` only for an approved full pilot.
 Different models/settings require separate `--run-name` values.
 No model runtime or GPU success is claimed before the smoke trial.
+
+### Optional fixed-choice scoring protocol
+
+The smoke run showed that free generation can produce descriptions instead of option letters.
+To distinguish formatting failures from option selection, use a separate run name and
+`--answer-mode choice` for **all five** methods. The runner reads only the question options,
+scores their consistent single-token spellings using the raw next-token logits, and picks
+the maximum. Relative probabilities are normalized over these option tokens, not calibrated
+confidence. The unrestricted next token and token IDs are logged. This is a separate protocol,
+not directly comparable as the same free-generation task; no ground truth is used in inference.
+Do not tune scoring using the test answers.
+
+```cmd
+python experiments\tempcompass\run_hf.py --out benchmarks\TempCompass\smoke --device cpu --answer-mode choice --run-name hf_smolvlm2_cpu_choice
+python experiments\tempcompass\evaluate.py --out benchmarks\TempCompass\smoke --device cuda --predictions benchmarks\TempCompass\smoke\prompts_cuda\hf_smolvlm2_cpu_choice\predictions.csv
+```
