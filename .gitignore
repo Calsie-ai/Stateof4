@@ -9,3 +9,6 @@ dist/
 *.avi
 *.pt
 *.pth
+
+# Local benchmark data and generated prompts
+benchmarks/
