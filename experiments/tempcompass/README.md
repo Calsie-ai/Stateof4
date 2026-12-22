@@ -39,7 +39,7 @@ Use the prompt text and attachments listed in
 `prompts_cuda/uploads_local.json` (local paths). Do not upload that manifest or
 `answer_key.json` to the model. Upload the specified images in order for B–E;
 for A upload the original video if the model interface supports it. A is
-not equivalent to an explicit fixed frame budget; the interface may sample video.
+not inherently equivalent to an explicit fixed frame budget; the interface may sample video.
 
 - A_video: original video, no additional metadata.
 - B_frames: identical uniform original visual frames and timestamps, no metadata.
@@ -99,8 +99,8 @@ same checkpoint for all five modes; each trial starts with a fresh conversation.
 SmolVLM2-500M-Video-Instruct is a small pretrained video/multi-image model.
 The checkpoint files require approximately 2 GB to download; actual GPU memory
 depends on the visual and text context. Existing CUDA PyTorch is reused. Check
-that Transformers, torchvision and a working Transformers video decoder
-(e.g. TorchCodec with FFmpeg on supported Windows builds) are installed.
+that Transformers, torchvision, OpenCV and num2words are installed. The video
+baseline uses predecoded original MP4 frames, so TorchCodec is not required.
 Do not reinstall CUDA PyTorch just to run this experiment.
 
 From Windows CMD, verify the inputs with no model loading:
@@ -118,11 +118,13 @@ hf download HuggingFaceTB/SmolVLM2-500M-Video-Instruct --exclude "onnx/*"
 Run the five smoke trials, then score offline:
 ```cmd
 python experiments\tempcompass\run_hf.py --out benchmarks\TempCompass\smoke --device cuda
-python experiments\tempcompass\evaluate.py --out benchmarks\TempCompass\smoke --device cuda --predictions benchmarks\TempCompass\smoke\prompts_cuda\hf_smolvlm2_500m\predictions.csv
+python experiments\tempcompass\evaluate.py --out benchmarks\TempCompass\smoke --device cuda --predictions benchmarks\TempCompass\smoke\prompts_cuda\hf_smolvlm2_500m_cv2\predictions.csv
 ```
 
-A uses the model's video path with up to eight sampled frames (4 fps target);
-it does not process all original frames. B–E use the exact same saved JPEGs.
+A uses OpenCV to uniformly sample up to eight original frames (4 fps target),
+then passes the RGB video array and original time metadata to the model's video
+processor, with further sampling disabled. It does not process all original
+frames in the model. B–E use the exact same saved JPEGs.
 Only B–E have matched visual evidence; compare A separately as a native-video
 baseline. Token counts include visual placeholder tokens from the processor,
 not just metadata text. Latency includes processing and generation with GPU

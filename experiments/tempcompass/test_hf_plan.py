@@ -2,12 +2,44 @@ import csv
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from types import SimpleNamespace
 
 from prepare import MODES, write_json
-from run_hf import load_plan, save_predictions, trial_messages
+from run_hf import decode_video_cv2, load_plan, save_predictions, trial_messages
 
 
 class TestHFPlan(unittest.TestCase):
+    def test_opencv_video_sample_preserves_source_indices(self):
+        import numpy as np
+
+        class Capture:
+            index = -1
+            released = False
+            def isOpened(self):
+                return True
+            def get(self, prop):
+                return {1: 150, 2: 30}[prop]
+            def grab(self):
+                self.index += 1
+                return self.index < 150
+            def retrieve(self):
+                return True, np.full((2, 3, 3), self.index, dtype=np.uint8)
+            def release(self):
+                self.released = True
+
+        cap = Capture()
+        fake = SimpleNamespace(VideoCapture=lambda path: cap, CAP_PROP_FRAME_COUNT=1,
+                               CAP_PROP_FPS=2, COLOR_BGR2RGB=3,
+                               cvtColor=lambda frame, code: frame)
+        with patch.dict("sys.modules", {"cv2": fake}):
+            frames, meta = decode_video_cv2("example.mp4", 8)
+        self.assertEqual(frames.shape, (8, 2, 3, 3))
+        self.assertEqual(meta["frames_indices"], [0, 21, 42, 63, 85, 106, 127, 149])
+        self.assertEqual(frames[:, 0, 0, 0].tolist(), meta["frames_indices"])
+        self.assertEqual(meta["duration"], 5)
+        self.assertTrue(cap.released)
+
     def test_matched_plan_and_journal_predictions(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)

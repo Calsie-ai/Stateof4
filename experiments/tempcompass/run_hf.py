@@ -35,6 +35,41 @@ def trial_messages(entry):
     ]}]
 
 
+def decode_video_cv2(path, max_frames, target_fps=4):
+    """Decode a bounded uniform sample of the original MP4, with source timestamps."""
+    import math
+    import cv2
+    import numpy as np
+
+    cap = cv2.VideoCapture(str(path))
+    try:
+        if not cap.isOpened():
+            raise ValueError(f"Cannot open original video: {path}")
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = float(cap.get(cv2.CAP_PROP_FPS))
+        if total < 1 or not math.isfinite(fps) or fps <= 0:
+            raise ValueError(f"Invalid source frame count/FPS: {path}")
+        duration = total / fps
+        count = min(max_frames, total, max(1, round(duration * target_fps)))
+        indices = np.linspace(0, total - 1, count, dtype=int)
+        frames = []
+        current = -1
+        for index in indices:
+            while current < index:
+                if not cap.grab():
+                    raise ValueError(f"Video ended before requested frame {index}: {path}")
+                current += 1
+            ok, frame = cap.retrieve()
+            if not ok:
+                raise ValueError(f"Could not decode frame {index}: {path}")
+            frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        metadata = dict(total_num_frames=total, fps=fps, duration=duration,
+                        frames_indices=indices.tolist())
+        return np.stack(frames), metadata
+    finally:
+        cap.release()
+
+
 def load_plan(base):
     entries = read_json(base / "uploads_local.json")
     keys = [(e["case_id"], e["mode"]) for e in entries]
@@ -71,7 +106,7 @@ def main():
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--revision", default="main")
-    p.add_argument("--run-name", default="hf_smolvlm2_500m")
+    p.add_argument("--run-name", default="hf_smolvlm2_500m_cv2")
     p.add_argument("--max-trials", type=int, default=5, help="maximum NEW trials this invocation")
     p.add_argument("--video-frames", type=int, default=8, help="cap video baseline sampling")
     p.add_argument("--max-new-tokens", type=int, default=16)
@@ -114,7 +149,8 @@ def main():
                   torch=str(torch.__version__), device=args.device,
                   device_name=torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
                   dtype=str(dtype), video_frames_cap=args.video_frames,
-                  video_sampling_fps=4, max_new_tokens=args.max_new_tokens,
+                  video_sampling_fps=4, video_decoder="opencv",
+                  max_new_tokens=args.max_new_tokens,
                   do_sample=False, plan_sha256=fingerprint.hexdigest())
     if (run / "config.json").exists():
         if read_json(run / "config.json") != config:
@@ -152,12 +188,19 @@ def main():
             torch.cuda.synchronize()
     for e in pending[:args.max_trials]:
         messages = trial_messages(e)
-        opts = {"num_frames": args.video_frames, "fps": 4} if e["mode"] == "A_video" else {}
         sync()
         start = time.perf_counter()
+        opts = {}
+        video_meta = None
+        if e["mode"] == "A_video":
+            # Pass already-decoded RGB frames to the video processor, not a path.
+            # This bypasses TorchCodec without changing B-E image inputs.
+            frames, video_meta = decode_video_cv2(e["attachments"][0], args.video_frames)
+            messages[0]["content"][0] = {"type": "video", "video": frames}
+            opts = {"do_sample_frames": False, "video_metadata": [video_meta]}
         inputs = processor.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=True,
-            return_dict=True, return_tensors="pt", **opts)
+            return_dict=True, return_tensors="pt", processor_kwargs=opts)
         # Keep token IDs/masks integral; cast floating visual inputs only.
         inputs = {k: v.to(device=device, dtype=dtype) if v.is_floating_point()
                   else v.to(device) for k, v in inputs.items() if torch.is_tensor(v)}
@@ -175,7 +218,7 @@ def main():
                    latency_ms=round((generated-start)*1000, 3), input_tokens=n,
                    preprocess_ms=round((processed-start)*1000, 3),
                    generate_ms=round((generated-processed)*1000, 3),
-                   generated_tokens=int(ids.shape[-1]-n))
+                   generated_tokens=int(ids.shape[-1]-n), video_metadata=video_meta)
         with journal.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False)+"\n")
         completed[(e["case_id"], e["mode"])] = {k: row[k] for k in FIELDS[2:]}
