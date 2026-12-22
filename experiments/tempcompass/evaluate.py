@@ -42,13 +42,15 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out",type=Path,default=Path("benchmarks/TempCompass/pilot"))
     p.add_argument("--device",choices=("cpu","cuda"),default="cpu")
+    p.add_argument("--predictions", type=Path, help="optional alternate predictions.csv")
     args=p.parse_args()
     cases=read_json(args.out/"manifest.json")["cases"]
     keys=read_json(args.out/"answer_key.json")
     if set(keys)!={c["case_id"] for c in cases}:
         raise ValueError("answer key does not match manifest")
     base=args.out/f"prompts_{args.device}"
-    with (base/"predictions.csv").open(newline="",encoding="utf-8-sig") as handle:
+    predictions_path=args.predictions or base/"predictions.csv"
+    with predictions_path.open(newline="",encoding="utf-8-sig") as handle:
         predictions=list(csv.DictReader(handle))
     report=score(cases,keys,predictions)
     for mode,stats in report["modes"].items():
@@ -68,7 +70,7 @@ def main():
                     values.append(value)
             metrics[name]=dict(count=len(values),mean=sum(values)/len(values) if values else None)
         report["modes"][mode]["inference_metrics"]=metrics
-    write_json(base/"scores.json",report)
+    write_json(predictions_path.with_name("scores.json"),report)
 
 
 if __name__=="__main__":
