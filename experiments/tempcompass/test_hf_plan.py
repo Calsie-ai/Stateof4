@@ -6,10 +6,15 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 from prepare import MODES, write_json
-from run_hf import decode_video_cv2, load_plan, save_predictions, trial_messages
+from run_hf import decode_video_cv2, load_plan, save_predictions, trial_messages, validate_context
 
 
 class TestHFPlan(unittest.TestCase):
+    def test_context_guard_includes_generation_budget(self):
+        validate_context(8176, 16, 8192)
+        with self.assertRaisesRegex(ValueError, 'exceed context'):
+            validate_context(8177, 16, 8192)
+
     def test_opencv_video_sample_preserves_source_indices(self):
         import numpy as np
 

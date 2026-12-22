@@ -99,6 +99,16 @@ def save_predictions(path, entries, completed):
     os.replace(tmp, path)
 
 
+def validate_context(input_tokens, max_new_tokens, limit):
+    """Never truncate questions or temporal evidence silently."""
+    if input_tokens + max_new_tokens > limit:
+        raise ValueError(
+            f"Trial would exceed context: {input_tokens} input + "
+            f"{max_new_tokens} output > {limit}. "
+            "Use a smaller matched evidence budget and a new run name."
+        )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, default=Path("benchmarks/TempCompass/pilot"))
@@ -106,7 +116,7 @@ def main():
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--revision", default="main")
-    p.add_argument("--run-name", default="hf_smolvlm2_500m_cv2")
+    p.add_argument("--run-name", default="hf_smolvlm2_500m_matched")
     p.add_argument("--max-trials", type=int, default=5, help="maximum NEW trials this invocation")
     p.add_argument("--video-frames", type=int, default=8, help="cap video baseline sampling")
     p.add_argument("--max-new-tokens", type=int, default=16)
@@ -150,6 +160,7 @@ def main():
                   device_name=torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
                   dtype=str(dtype), video_frames_cap=args.video_frames,
                   video_sampling_fps=4, video_decoder="opencv",
+                  image_splitting=False, context_guard=True,
                   max_new_tokens=args.max_new_tokens,
                   do_sample=False, plan_sha256=fingerprint.hexdigest())
     if (run / "config.json").exists():
@@ -183,6 +194,12 @@ def main():
     model = AutoModelForImageTextToText.from_pretrained(
         snapshot, local_files_only=True, trust_remote_code=False,
         dtype=dtype, use_safetensors=True).to(device).eval()
+    text_config = getattr(model.config, "text_config", model.config)
+    limits = [getattr(processor.tokenizer, "model_max_length", None),
+              getattr(text_config, "max_position_embeddings", None)]
+    context_limit = min((v for v in limits if isinstance(v, int) and 0 < v < 10**9),
+                        default=8192)
+    print(f"Context limit: {context_limit}; image splitting disabled for B-E.", flush=True)
     def sync():
         if device.type == "cuda":
             torch.cuda.synchronize()
@@ -190,7 +207,7 @@ def main():
         messages = trial_messages(e)
         sync()
         start = time.perf_counter()
-        opts = {}
+        opts = {"images_kwargs": {"do_image_splitting": False}}
         video_meta = None
         if e["mode"] == "A_video":
             # Pass already-decoded RGB frames to the video processor, not a path.
@@ -201,10 +218,12 @@ def main():
         inputs = processor.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=True,
             return_dict=True, return_tensors="pt", processor_kwargs=opts)
+        n = int(inputs["input_ids"].shape[-1])
+        validate_context(n, args.max_new_tokens, context_limit)
+        print(f"Prepared {e['case_id']} {e['mode']}: {n} input tokens", flush=True)
         # Keep token IDs/masks integral; cast floating visual inputs only.
         inputs = {k: v.to(device=device, dtype=dtype) if v.is_floating_point()
                   else v.to(device) for k, v in inputs.items() if torch.is_tensor(v)}
-        n = int(inputs["input_ids"].shape[-1])
         sync()
         processed = time.perf_counter()
         with torch.inference_mode():

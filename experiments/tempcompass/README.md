@@ -118,13 +118,17 @@ hf download HuggingFaceTB/SmolVLM2-500M-Video-Instruct --exclude "onnx/*"
 Run the five smoke trials, then score offline:
 ```cmd
 python experiments\tempcompass\run_hf.py --out benchmarks\TempCompass\smoke --device cuda
-python experiments\tempcompass\evaluate.py --out benchmarks\TempCompass\smoke --device cuda --predictions benchmarks\TempCompass\smoke\prompts_cuda\hf_smolvlm2_500m_cv2\predictions.csv
+python experiments\tempcompass\evaluate.py --out benchmarks\TempCompass\smoke --device cuda --predictions benchmarks\TempCompass\smoke\prompts_cuda\hf_smolvlm2_500m_matched\predictions.csv
 ```
 
 A uses OpenCV to uniformly sample up to eight original frames (4 fps target),
 then passes the RGB video array and original time metadata to the model's video
 processor, with further sampling disabled. It does not process all original
-frames in the model. B–E use the exact same saved JPEGs.
+frames in the model. B–E use the exact same saved JPEGs, with image splitting disabled for all four modes.
+This prevents the image processor from converting a single reference into many
+visual tiles. The runner checks context capacity (including generation budget)
+before inference and does not truncate prompts. Previous tiled results must
+not be mixed with this protocol.
 Only B–E have matched visual evidence; compare A separately as a native-video
 baseline. Token counts include visual placeholder tokens from the processor,
 not just metadata text. Latency includes processing and generation with GPU
