@@ -1,0 +1,10 @@
+# Evidence provenance and scope
+
+The neighboring CSV contains selected numerical observations transcribed from the repository's documented synthetic feature-cache table and the author's reported terminal outputs. The values are not regenerated, averaged across unreported runs, or presented as original raw JSON. Error, reuse, pairs, and rows refer to the specific experiment scope.
+
+- `repository_documented`: values visible in the pinned main documentation, notably docs/decoupled_computation.md. The script is available, but this table is not a raw output artifact.
+- `author_terminal`: values reported by Sajan Giri in the development conversation. The original per-frame result files were not supplied for this draft. Source revisions for many older run logs, input video hash, complete environment and repeats remain unverified.
+- TempCompass free-generation smoke: corrected, matched B-E frame inputs without image splitting, seed 20261222, one direction question, CPU inference. The actual answer labels are not published here. Results are 0/1 correct for every mode, with A and B valid responses and C-E invalid descriptive responses. No choice-mode result has been supplied.
+- Earlier Eventful Transformer runs with all-zero weight initialization and the earlier context-overflow video reasoning attempt are excluded. CUDA OOM, absent Triton and initial video-decoding errors are documented failure modes, not timed comparisons.
+
+Request the original `attention_benchmark.json`, `video_pipeline_benchmark.json`, `timed_native_benchmark.json`, `contextual_benchmark.json`, `eventful_benchmark.json`, `decoupled_benchmark.json` (if generated), and TempCompass `config.json`, `trials.jsonl`, `scores.json`, local extraction report, manifest and evidence summary. Remove private paths, keys, and restricted media; record hashes and exact commands, and archive the originals under an immutable run identifier. Further tests are pending; do not characterize this draft as independent proof of superior computation or semantic comprehension.
