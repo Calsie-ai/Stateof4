@@ -112,7 +112,7 @@ python -c "import torch,transformers,torchvision; print(transformers.__version__
 
 Only if you approve the download yourself, cache the model:
 ```cmd
-hf download HuggingFaceTB/SmolVLM2-500M-Video-Instruct
+hf download HuggingFaceTB/SmolVLM2-500M-Video-Instruct --exclude "onnx/*"
 ```
 
 Run the five smoke trials, then score offline:
